@@ -15,17 +15,15 @@ type Store struct {
 	pool *pgxpool.Pool
 }
 
-func New(ctx context.Context, connString string) (*Store, error) {
-	pool, err := pgxpool.New(ctx, connString)
+func New(ctx context.Context, databaseURL string) (*Store, error) {
+	pool, err := pgxpool.New(ctx, databaseURL)
 	if err != nil {
 		return nil, fmt.Errorf("create pgx pool: %w", err)
 	}
-
 	if err := pool.Ping(ctx); err != nil {
 		pool.Close()
 		return nil, fmt.Errorf("ping postgres: %w", err)
 	}
-
 	return &Store{pool: pool}, nil
 }
 
@@ -35,67 +33,67 @@ func (s *Store) Close() {
 	}
 }
 
-// GetChatState loads the persisted state for a chat peer, or returns nil if not found yet.
-func (s *Store) GetChatState(ctx context.Context, peerID int64) (*domain.ChatState, error) {
-	query := `
-	SELECT peer_id, peer_type, title, last_msg_id, stage, last_summary, last_activity_at, updated_at
-	FROM client_chats
-	WHERE peer_id = $1`
+func (s *Store) GetChatState(ctx context.Context, employeeID, peerID int64) (*domain.ChatState, error) {
+	const q = `
+		SELECT employee_id, peer_id, peer_type, title, last_msg_id, stage, last_summary, last_activity_at
+		FROM client_chats
+		WHERE employee_id = $1 AND peer_id = $2
+	`
 
-	var (
-		peerType   string
-		stage      string
-		lastActive *time.Time
-		updatedAt  time.Time
-		st         domain.ChatState
-	)
+	var state domain.ChatState
+	var stageStr string
+	var lastActivity *time.Time
 
-	err := s.pool.QueryRow(ctx, query, peerID).Scan(
-		&st.PeerID,
-		&peerType,
-		&st.Title,
-		&st.LastMsgID,
-		&stage,
-		&st.LastSummary,
-		&lastActive,
-		&updatedAt,
+	err := s.pool.QueryRow(ctx, q, employeeID, peerID).Scan(
+		&state.EmployeeID,
+		&state.PeerID,
+		&state.PeerType,
+		&state.Title,
+		&state.LastMsgID,
+		&stageStr,
+		&state.LastSummary,
+		&lastActivity,
 	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
 	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("get chat state for peer %d: %w", peerID, err)
+		return nil, fmt.Errorf("get chat state (employee=%d, peer=%d): %w", employeeID, peerID, err)
 	}
 
-	st.PeerType = domain.PeerType(peerType)
-	st.Stage = domain.Stage(stage)
-	st.LastActivityAt = lastActive
-	st.UpdatedAt = updatedAt
-
-	return &st, nil
+	state.Stage = domain.Stage(stageStr)
+	state.LastActivityAt = lastActivity
+	return &state, nil
 }
 
-// UpsertChatState inserts or updates chat state while advancing last_msg_id monotonically.
 func (s *Store) UpsertChatState(ctx context.Context, state domain.ChatState) error {
-	query := `
-	INSERT INTO client_chats (
-		peer_id, peer_type, title, last_msg_id, stage, last_summary, last_activity_at, updated_at
-	)
-	VALUES ($1, $2, $3, $4, $5, $6, $7, NOW())
-	ON CONFLICT (peer_id) DO UPDATE SET
-		peer_type = EXCLUDED.peer_type,
-		title = EXCLUDED.title,
-		last_msg_id = GREATEST(client_chats.last_msg_id, EXCLUDED.last_msg_id),
-		stage = CASE WHEN EXCLUDED.stage <> '' THEN EXCLUDED.stage ELSE client_chats.stage END,
-		last_summary = CASE WHEN EXCLUDED.last_summary <> '' THEN EXCLUDED.last_summary ELSE client_chats.last_summary END,
-		last_activity_at = COALESCE(EXCLUDED.last_activity_at, client_chats.last_activity_at),
-		updated_at = NOW()`
+	const q = `
+		INSERT INTO client_chats (
+			employee_id, peer_id, peer_type, title, last_msg_id, stage, last_summary, last_activity_at, updated_at
+		)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW())
+		ON CONFLICT (employee_id, peer_id) DO UPDATE SET
+			peer_type = EXCLUDED.peer_type,
+			title = EXCLUDED.title,
+			last_msg_id = GREATEST(client_chats.last_msg_id, EXCLUDED.last_msg_id),
+			stage = CASE
+				WHEN EXCLUDED.stage <> '' THEN EXCLUDED.stage
+				ELSE client_chats.stage
+			END,
+			last_summary = CASE
+				WHEN EXCLUDED.last_summary <> '' THEN EXCLUDED.last_summary
+				ELSE client_chats.last_summary
+			END,
+			last_activity_at = COALESCE(EXCLUDED.last_activity_at, client_chats.last_activity_at),
+			updated_at = NOW()
+	`
 
 	_, err := s.pool.Exec(
 		ctx,
-		query,
+		q,
+		state.EmployeeID,
 		state.PeerID,
-		string(state.PeerType),
+		state.PeerType,
 		state.Title,
 		state.LastMsgID,
 		string(state.Stage),
@@ -103,22 +101,23 @@ func (s *Store) UpsertChatState(ctx context.Context, state domain.ChatState) err
 		state.LastActivityAt,
 	)
 	if err != nil {
-		return fmt.Errorf("upsert chat state for peer %d: %w", state.PeerID, err)
+		return fmt.Errorf("upsert chat state (employee=%d, peer=%d): %w", state.EmployeeID, state.PeerID, err)
 	}
 	return nil
 }
 
-// RecordDigestRun persists summary metrics for a single digest execution.
 func (s *Store) RecordDigestRun(ctx context.Context, run domain.DigestRun) error {
-	query := `
-	INSERT INTO digest_runs (
-		folder_name, chats_checked, chats_with_new_msgs, status, error_message
-	)
-	VALUES ($1, $2, $3, $4, $5)`
+	const q = `
+		INSERT INTO digest_runs (
+			employee_id, folder_name, chats_checked, chats_with_new_msgs, status, error_message
+		)
+		VALUES ($1, $2, $3, $4, $5, $6)
+	`
 
 	_, err := s.pool.Exec(
 		ctx,
-		query,
+		q,
+		run.EmployeeID,
 		run.FolderName,
 		run.ChatsChecked,
 		run.ChatsWithNewMsgs,
@@ -129,4 +128,86 @@ func (s *Store) RecordDigestRun(ctx context.Context, run domain.DigestRun) error
 		return fmt.Errorf("record digest run: %w", err)
 	}
 	return nil
+}
+
+func (s *Store) ListActiveEmployees(ctx context.Context) ([]domain.Employee, error) {
+	const q = `
+		SELECT id, full_name, role, telegram_chat_id, folder_name, session_path, is_active, created_at, updated_at
+		FROM employees
+		WHERE is_active = TRUE
+		ORDER BY id ASC
+	`
+
+	rows, err := s.pool.Query(ctx, q)
+	if err != nil {
+		return nil, fmt.Errorf("list active employees: %w", err)
+	}
+	defer rows.Close()
+
+	var list []domain.Employee
+	for rows.Next() {
+		var emp domain.Employee
+		var roleStr string
+		if err := rows.Scan(
+			&emp.ID,
+			&emp.FullName,
+			&roleStr,
+			&emp.TGChatID,
+			&emp.FolderName,
+			&emp.SessionPath,
+			&emp.IsActive,
+			&emp.CreatedAt,
+			&emp.UpdatedAt,
+		); err != nil {
+			return nil, fmt.Errorf("scan employee: %w", err)
+		}
+		emp.Role = domain.Role(roleStr)
+		list = append(list, emp)
+	}
+
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate employees: %w", err)
+	}
+	return list, nil
+}
+
+func (s *Store) ListManagers(ctx context.Context) ([]domain.Employee, error) {
+	const q = `
+		SELECT id, full_name, role, telegram_chat_id, folder_name, session_path, is_active, created_at, updated_at
+		FROM employees
+		WHERE is_active = TRUE AND role = 'manager' AND telegram_chat_id IS NOT NULL
+		ORDER BY id ASC
+	`
+
+	rows, err := s.pool.Query(ctx, q)
+	if err != nil {
+		return nil, fmt.Errorf("list managers: %w", err)
+	}
+	defer rows.Close()
+
+	var managers []domain.Employee
+	for rows.Next() {
+		var emp domain.Employee
+		var roleStr string
+		if err := rows.Scan(
+			&emp.ID,
+			&emp.FullName,
+			&roleStr,
+			&emp.TGChatID,
+			&emp.FolderName,
+			&emp.SessionPath,
+			&emp.IsActive,
+			&emp.CreatedAt,
+			&emp.UpdatedAt,
+		); err != nil {
+			return nil, fmt.Errorf("scan manager: %w", err)
+		}
+		emp.Role = domain.Role(roleStr)
+		managers = append(managers, emp)
+	}
+
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate managers: %w", err)
+	}
+	return managers, nil
 }

@@ -1,6 +1,9 @@
 package domain
 
-import "time"
+import (
+	"context"
+	"time"
+)
 
 type PeerType string
 
@@ -27,6 +30,11 @@ type FolderChat struct {
 	Title    string
 }
 
+type FolderChatMessages struct {
+	Chat     FolderChat
+	Messages []Message
+}
+
 type Message struct {
 	ID        int
 	SenderID  int64
@@ -36,6 +44,7 @@ type Message struct {
 }
 
 type ChatState struct {
+	EmployeeID     int64
 	PeerID         int64
 	PeerType       PeerType
 	Title          string
@@ -47,6 +56,18 @@ type ChatState struct {
 }
 
 type ChatSummaryResult struct {
-	Stage   Stage
-	Summary string
+	Stage   Stage  `json:"stage"`
+	Summary string `json:"summary"`
+}
+
+// BatchChatReader is an optional port for reading a folder and its new messages
+// within a single underlying session for a given employee.
+type BatchChatReader interface {
+	FetchFolderActivity(
+		ctx context.Context,
+		folderName string,
+		initialLimit int,
+		stepDelay time.Duration,
+		afterMsgIDForChat func(ctx context.Context, chat FolderChat) (int, error),
+	) ([]FolderChatMessages, error)
 }

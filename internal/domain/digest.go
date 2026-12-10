@@ -14,6 +14,7 @@ const (
 )
 
 type DigestRun struct {
+	EmployeeID       int64
 	FolderName       string
 	ChatsChecked     int
 	ChatsWithNewMsgs int
@@ -31,9 +32,11 @@ type ChatDigestItem struct {
 }
 
 type DigestReport struct {
-	FolderName string
-	Items      []ChatDigestItem
-	Run        DigestRun
+	EmployeeID   int64
+	EmployeeName string
+	FolderName   string
+	Items        []ChatDigestItem
+	Run          DigestRun
 }
 
 type ChatReader interface {
@@ -42,7 +45,7 @@ type ChatReader interface {
 }
 
 type StateRepository interface {
-	GetChatState(ctx context.Context, peerID int64) (*ChatState, error)
+	GetChatState(ctx context.Context, employeeID, peerID int64) (*ChatState, error)
 	UpsertChatState(ctx context.Context, state ChatState) error
 	RecordDigestRun(ctx context.Context, run DigestRun) error
 }
@@ -50,4 +53,10 @@ type StateRepository interface {
 type Summarizer interface {
 	SummarizeChat(ctx context.Context, chat FolderChat, previousState *ChatState, messages []Message) (ChatSummaryResult, error)
 }
+
+type Notifier interface {
+	SendReport(ctx context.Context, chatID int64, report DigestReport) error
+}
+
+
 

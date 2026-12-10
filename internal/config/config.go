@@ -24,6 +24,13 @@ type Config struct {
 	DBPass    string
 	DBName    string
 	DBSSLMode string
+
+	LLMBaseURL string
+	LLMAPIKey  string
+	LLMModel   string
+
+	TGBotToken string
+	TGChatID   int64
 }
 
 func (c *Config) DatabaseURL() string {
@@ -99,6 +106,29 @@ func Load() (*Config, error) {
 		dbSSLMode = "disable"
 	}
 
+	llmBaseURL := strings.TrimSpace(os.Getenv("LLM_BASE_URL"))
+	if llmBaseURL == "" {
+		llmBaseURL = "https://generativelanguage.googleapis.com/v1beta/openai"
+	}
+
+	llmAPIKey := strings.TrimSpace(os.Getenv("LLM_API_KEY"))
+
+	llmModel := strings.TrimSpace(os.Getenv("LLM_MODEL"))
+	if llmModel == "" {
+		llmModel = "gemini-2.5-flash"
+	}
+
+	tgBotToken := strings.TrimSpace(os.Getenv("TG_BOT_TOKEN"))
+
+	var tgChatID int64
+	if rawChatID := strings.TrimSpace(os.Getenv("TG_CHAT_ID")); rawChatID != "" {
+		parsedID, err := strconv.ParseInt(rawChatID, 10, 64)
+		if err != nil {
+			return nil, fmt.Errorf("invalid TG_CHAT_ID: %w", err)
+		}
+		tgChatID = parsedID
+	}
+
 	return &Config{
 		TGAPIID:      apiID,
 		TGAPIHash:    apiHash,
@@ -111,5 +141,10 @@ func Load() (*Config, error) {
 		DBPass:       dbPass,
 		DBName:       dbName,
 		DBSSLMode:    dbSSLMode,
+		LLMBaseURL:   llmBaseURL,
+		LLMAPIKey:    llmAPIKey,
+		LLMModel:     llmModel,
+		TGBotToken:   tgBotToken,
+		TGChatID:       tgChatID,
 	}, nil
 }

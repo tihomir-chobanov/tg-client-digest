@@ -14,6 +14,12 @@ type Options struct {
 	StepDelay          time.Duration
 }
 
+type fetchedChatBatch struct {
+	chat      domain.FolderChat
+	prevState *domain.ChatState
+	msgs      []domain.Message
+}
+
 type Service struct {
 	reader     domain.ChatReader
 	repo       domain.StateRepository
@@ -27,6 +33,9 @@ func NewService(
 	summarizer domain.Summarizer,
 	opts Options,
 ) *Service {
+	if opts.FolderName == "" {
+		opts.FolderName = "Clients"
+	}
 	if opts.InitialMessagePool <= 0 {
 		opts.InitialMessagePool = 20
 	}
@@ -42,27 +51,113 @@ func NewService(
 	}
 }
 
-// Run executes one incremental digest pass across all chats in the configured folder.
-func (s *Service) Run(ctx context.Context) (*domain.DigestReport, error) {
+// Run executes one incremental digest pass across all chats in the configured folder for a given employee.
+func (s *Service) Run(ctx context.Context, employeeID int64) (*domain.DigestReport, error) {
 	report := &domain.DigestReport{
+		EmployeeID: employeeID,
 		FolderName: s.opts.FolderName,
 		Run: domain.DigestRun{
+			EmployeeID: employeeID,
 			FolderName: s.opts.FolderName,
 			Status:     domain.RunStatusSuccess,
 		},
 	}
 
-	chats, err := s.reader.ListFolderChats(ctx, s.opts.FolderName)
-	if err != nil {
-		report.Run.Status = domain.RunStatusFailed
-		report.Run.ErrorMessage = err.Error()
-		_ = s.repo.RecordDigestRun(ctx, report.Run)
-		return nil, fmt.Errorf("list folder chats %q: %w", s.opts.FolderName, err)
+	var batches []fetchedChatBatch
+
+	if batchReader, ok := s.reader.(domain.BatchChatReader); ok {
+		prevStatesByPeer := make(map[int64]*domain.ChatState)
+
+		rawBatches, err := batchReader.FetchFolderActivity(
+			ctx,
+			s.opts.FolderName,
+			s.opts.InitialMessagePool,
+			s.opts.StepDelay,
+			func(ctx context.Context, chat domain.FolderChat) (int, error) {
+				prevState, stateErr := s.repo.GetChatState(ctx, employeeID, chat.PeerID)
+				if stateErr != nil {
+					return 0, stateErr
+				}
+				prevStatesByPeer[chat.PeerID] = prevState
+				if prevState != nil {
+					return prevState.LastMsgID, nil
+				}
+				return 0, nil
+			},
+		)
+		if err != nil {
+			report.Run.Status = domain.RunStatusFailed
+			report.Run.ErrorMessage = err.Error()
+			_ = s.repo.RecordDigestRun(ctx, report.Run)
+			return nil, fmt.Errorf("fetch folder activity %q: %w", s.opts.FolderName, err)
+		}
+
+		report.Run.ChatsChecked = len(rawBatches)
+		batches = make([]fetchedChatBatch, 0, len(rawBatches))
+		for _, item := range rawBatches {
+			batches = append(batches, fetchedChatBatch{
+				chat:      item.Chat,
+				prevState: prevStatesByPeer[item.Chat.PeerID],
+				msgs:      item.Messages,
+			})
+		}
+	} else {
+		chats, err := s.reader.ListFolderChats(ctx, s.opts.FolderName)
+		if err != nil {
+			report.Run.Status = domain.RunStatusFailed
+			report.Run.ErrorMessage = err.Error()
+			_ = s.repo.RecordDigestRun(ctx, report.Run)
+			return nil, fmt.Errorf("list folder chats %q: %w", s.opts.FolderName, err)
+		}
+
+		report.Run.ChatsChecked = len(chats)
+		batches = make([]fetchedChatBatch, 0, len(chats))
+
+		for i, chat := range chats {
+			if ctx.Err() != nil {
+				report.Run.Status = domain.RunStatusPartialError
+				report.Run.ErrorMessage = ctx.Err().Error()
+				_ = s.repo.RecordDigestRun(ctx, report.Run)
+				return report, ctx.Err()
+			}
+
+			if i > 0 {
+				if err := sleepCtx(ctx, s.opts.StepDelay); err != nil {
+					report.Run.Status = domain.RunStatusPartialError
+					report.Run.ErrorMessage = err.Error()
+					_ = s.repo.RecordDigestRun(ctx, report.Run)
+					return report, err
+				}
+			}
+
+			prevState, err := s.repo.GetChatState(ctx, employeeID, chat.PeerID)
+			if err != nil {
+				report.Run.Status = domain.RunStatusPartialError
+				report.Run.ErrorMessage = fmt.Sprintf("chat %d (%s): %v", chat.PeerID, chat.Title, err)
+				continue
+			}
+
+			afterMsgID := 0
+			if prevState != nil {
+				afterMsgID = prevState.LastMsgID
+			}
+
+			msgs, err := s.reader.FetchNewMessages(ctx, chat, afterMsgID, s.opts.InitialMessagePool)
+			if err != nil {
+				report.Run.Status = domain.RunStatusPartialError
+				report.Run.ErrorMessage = fmt.Sprintf("fetch messages chat %d (%s): %v", chat.PeerID, chat.Title, err)
+				continue
+			}
+
+			batches = append(batches, fetchedChatBatch{
+				chat:      chat,
+				prevState: prevState,
+				msgs:      msgs,
+			})
+		}
 	}
 
-	report.Run.ChatsChecked = len(chats)
-
-	for i, chat := range chats {
+	for _, b := range batches {
 		if ctx.Err() != nil {
 			report.Run.Status = domain.RunStatusPartialError
 			report.Run.ErrorMessage = ctx.Err().Error()
@@ -70,99 +165,7 @@ func (s *Service) Run(ctx context.Context) (*domain.DigestReport, error) {
 			return report, ctx.Err()
 		}
 
-		if i > 0 {
-			if err := sleepCtx(ctx, s.opts.StepDelay); err != nil {
-				report.Run.Status = domain.RunStatusPartialError
-				report.Run.ErrorMessage = err.Error()
-				_ = s.repo.RecordDigestRun(ctx, report.Run)
-				return report, err
-			}
-		}
-
-		prevState, err := s.repo.GetChatState(ctx, chat.PeerID)
-		if err != nil {
-			report.Run.Status = domain.RunStatusPartialError
-			report.Run.ErrorMessage = fmt.Sprintf("chat %d (%s): %v", chat.PeerID, chat.Title, err)
-			continue
-		}
-
-		afterMsgID := 0
-		if prevState != nil {
-			afterMsgID = prevState.LastMsgID
-		}
-
-		msgs, err := s.reader.FetchNewMessages(ctx, chat, afterMsgID, s.opts.InitialMessagePool)
-		if err != nil {
-			report.Run.Status = domain.RunStatusPartialError
-			report.Run.ErrorMessage = fmt.Sprintf("fetch messages chat %d (%s): %v", chat.PeerID, chat.Title, err)
-			continue
-		}
-
-		maxMsgID := afterMsgID
-		var lastActive *time.Time
-		if prevState != nil {
-			lastActive = prevState.LastActivityAt
-		}
-
-		for _, m := range msgs {
-			if m.ID > maxMsgID {
-				maxMsgID = m.ID
-			}
-			ts := m.Timestamp
-			lastActive = &ts
-		}
-
-		stage := domain.StageNew
-		summary := ""
-		if prevState != nil {
-			if prevState.Stage != "" {
-				stage = prevState.Stage
-			}
-			summary = prevState.LastSummary
-		}
-
-		if len(msgs) > 0 && s.summarizer != nil {
-			res, sumErr := s.summarizer.SummarizeChat(ctx, chat, prevState, msgs)
-			if sumErr != nil {
-				report.Run.Status = domain.RunStatusPartialError
-				report.Run.ErrorMessage = fmt.Sprintf("summarize chat %d (%s): %v", chat.PeerID, chat.Title, sumErr)
-			} else {
-				if res.Stage != "" {
-					stage = res.Stage
-				}
-				if res.Summary != "" {
-					summary = res.Summary
-				}
-			}
-		}
-
-		nextState := domain.ChatState{
-			PeerID:         chat.PeerID,
-			PeerType:       chat.PeerType,
-			Title:          chat.Title,
-			LastMsgID:      maxMsgID,
-			Stage:          stage,
-			LastSummary:    summary,
-			LastActivityAt: lastActive,
-		}
-
-		if err := s.repo.UpsertChatState(ctx, nextState); err != nil {
-			report.Run.Status = domain.RunStatusPartialError
-			report.Run.ErrorMessage = fmt.Sprintf("upsert state chat %d (%s): %v", chat.PeerID, chat.Title, err)
-			continue
-		}
-
-		if len(msgs) > 0 {
-			report.Run.ChatsWithNewMsgs++
-			report.Items = append(report.Items, domain.ChatDigestItem{
-				Chat:       chat,
-				NewCount:   len(msgs),
-				MaxMsgID:   maxMsgID,
-				Stage:      stage,
-				Summary:    summary,
-				LastActive: lastActive,
-			})
-		}
+		s.applyChatBatch(ctx, employeeID, report, b)
 	}
 
 	if err := s.repo.RecordDigestRun(ctx, report.Run); err != nil {
@@ -170,6 +173,84 @@ func (s *Service) Run(ctx context.Context) (*domain.DigestReport, error) {
 	}
 
 	return report, nil
+}
+
+func (s *Service) applyChatBatch(
+	ctx context.Context,
+	employeeID int64,
+	report *domain.DigestReport,
+	b fetchedChatBatch,
+) {
+	afterMsgID := 0
+	maxMsgID := 0
+	var lastActive *time.Time
+	stage := domain.StageNew
+	summary := ""
+
+	if b.prevState != nil {
+		afterMsgID = b.prevState.LastMsgID
+		maxMsgID = b.prevState.LastMsgID
+		lastActive = b.prevState.LastActivityAt
+		if b.prevState.Stage != "" {
+			stage = b.prevState.Stage
+		}
+		summary = b.prevState.LastSummary
+	}
+
+	for _, m := range b.msgs {
+		if m.ID > maxMsgID {
+			maxMsgID = m.ID
+		}
+		ts := m.Timestamp
+		lastActive = &ts
+	}
+	if maxMsgID < afterMsgID {
+		maxMsgID = afterMsgID
+	}
+
+	if len(b.msgs) > 0 && s.summarizer != nil {
+		res, sumErr := s.summarizer.SummarizeChat(ctx, b.chat, b.prevState, b.msgs)
+		if sumErr != nil {
+			report.Run.Status = domain.RunStatusPartialError
+			report.Run.ErrorMessage = fmt.Sprintf("summarize chat %d (%s): %v", b.chat.PeerID, b.chat.Title, sumErr)
+		} else {
+			if res.Stage != "" {
+				stage = res.Stage
+			}
+			if res.Summary != "" {
+				summary = res.Summary
+			}
+		}
+	}
+
+	nextState := domain.ChatState{
+		EmployeeID:     employeeID,
+		PeerID:         b.chat.PeerID,
+		PeerType:       b.chat.PeerType,
+		Title:          b.chat.Title,
+		LastMsgID:      maxMsgID,
+		Stage:          stage,
+		LastSummary:    summary,
+		LastActivityAt: lastActive,
+	}
+
+	if err := s.repo.UpsertChatState(ctx, nextState); err != nil {
+		report.Run.Status = domain.RunStatusPartialError
+		report.Run.ErrorMessage = fmt.Sprintf("upsert state chat %d (%s): %v", b.chat.PeerID, b.chat.Title, err)
+		return
+	}
+
+	if len(b.msgs) > 0 {
+		report.Run.ChatsWithNewMsgs++
+		report.Items = append(report.Items, domain.ChatDigestItem{
+			Chat:       b.chat,
+			NewCount:   len(b.msgs),
+			MaxMsgID:   maxMsgID,
+			Stage:      stage,
+			Summary:    summary,
+			LastActive: lastActive,
+		})
+	}
 }
 
 func sleepCtx(ctx context.Context, d time.Duration) error {

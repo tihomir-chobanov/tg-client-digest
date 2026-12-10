@@ -111,90 +111,94 @@ func (c *Client) resolveInputPeer(chat domain.FolderChat) (tg.InputPeerClass, er
 	}
 }
 
+// Login ensures an authenticated session is stored at c.sessionPath.
+func (c *Client) Login(ctx context.Context) error {
+	return c.withAuth(ctx, func(_ context.Context, _ *tg.Client) error {
+		return nil
+	})
+}
+
 // ListFolderChats returns all chats in the target Telegram folder and caches peer access hashes.
 func (c *Client) ListFolderChats(ctx context.Context, folderName string) ([]domain.FolderChat, error) {
 	var chatsOut []domain.FolderChat
+	err := c.withAuth(ctx, func(ctx context.Context, api *tg.Client) error {
+		var err error
+		chatsOut, err = c.listFolderChatsWithAPI(ctx, api, folderName)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return chatsOut, nil
+}
+
+// FetchNewMessages retrieves messages for a single chat after afterMsgID in chronological order.
+// When afterMsgID is 0, initialLimit caps how many recent messages are loaded on first scan.
+func (c *Client) FetchNewMessages(
+	ctx context.Context,
+	chat domain.FolderChat,
+	afterMsgID int,
+	initialLimit int,
+) ([]domain.Message, error) {
+	var msgs []domain.Message
+	err := c.withAuth(ctx, func(ctx context.Context, api *tg.Client) error {
+		var err error
+		msgs, err = c.fetchNewMessagesWithAPI(ctx, api, chat, afterMsgID, initialLimit)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return msgs, nil
+}
+
+// FetchFolderActivity opens a single MTProto connection for the client session,
+// resolves the target folder, and fetches new messages for each chat.
+func (c *Client) FetchFolderActivity(
+	ctx context.Context,
+	folderName string,
+	initialLimit int,
+	stepDelay time.Duration,
+	afterMsgIDForChat func(ctx context.Context, chat domain.FolderChat) (int, error),
+) ([]domain.FolderChatMessages, error) {
+	var results []domain.FolderChatMessages
 
 	err := c.withAuth(ctx, func(ctx context.Context, api *tg.Client) error {
-		filtersRes, err := api.MessagesGetDialogFilters(ctx)
+		chats, err := c.listFolderChatsWithAPI(ctx, api, folderName)
 		if err != nil {
-			return fmt.Errorf("get dialog filters: %w", err)
+			return err
 		}
 
-		var targetFilter *tg.DialogFilter
-		var availableTitles []string
-		normalizedTarget := normalizeFolderName(folderName)
-
-		for _, f := range filtersRes.Filters {
-			switch v := f.(type) {
-			case *tg.DialogFilter:
-				title := strings.TrimSpace(v.Title.Text)
-				if title != "" {
-					availableTitles = append(availableTitles, title)
-				}
-				if normalizeFolderName(title) == normalizedTarget {
-					targetFilter = v
-				}
-			case *tg.DialogFilterChatlist:
-				title := strings.TrimSpace(v.Title.Text)
-				if title != "" {
-					availableTitles = append(availableTitles, title+" (chatlist)")
+		results = make([]domain.FolderChatMessages, 0, len(chats))
+		for i, chat := range chats {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if i > 0 && stepDelay > 0 {
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-time.After(stepDelay):
 				}
 			}
-		}
 
-		if targetFilter == nil {
-			return fmt.Errorf(
-				"folder %q not found in Telegram chat folders (found: %v)",
-				folderName,
-				availableTitles,
-			)
-		}
-
-		dialogPeers := make([]tg.InputDialogPeerClass, 0, len(targetFilter.IncludePeers))
-		for _, peer := range targetFilter.IncludePeers {
-			dialogPeers = append(dialogPeers, &tg.InputDialogPeer{Peer: peer})
-		}
-
-		dialogsRes, err := api.MessagesGetPeerDialogs(ctx, dialogPeers)
-		if err != nil {
-			return fmt.Errorf("get peer dialogs: %w", err)
-		}
-
-		usersByID := make(map[int64]*tg.User, len(dialogsRes.Users))
-		for _, u := range dialogsRes.Users {
-			user, ok := u.(*tg.User)
-			if !ok {
-				continue
+			afterMsgID := 0
+			if afterMsgIDForChat != nil {
+				afterMsgID, err = afterMsgIDForChat(ctx, chat)
+				if err != nil {
+					return fmt.Errorf("load cursor for chat %d: %w", chat.PeerID, err)
+				}
 			}
-			usersByID[user.ID] = user
-			c.cachePeer(domain.PeerTypeUser, user.ID, user.AccessHash)
-		}
 
-		chatsByID := make(map[int64]string, len(dialogsRes.Chats))
-		for _, ch := range dialogsRes.Chats {
-			switch v := ch.(type) {
-			case *tg.Chat:
-				chatsByID[v.ID] = v.Title
-				c.cachePeer(domain.PeerTypeChat, v.ID, 0)
-			case *tg.Channel:
-				chatsByID[v.ID] = v.Title
-				c.cachePeer(domain.PeerTypeChannel, v.ID, v.AccessHash)
+			msgs, err := c.fetchNewMessagesWithAPI(ctx, api, chat, afterMsgID, initialLimit)
+			if err != nil {
+				return err
 			}
-		}
 
-		seen := make(map[string]struct{}, len(targetFilter.IncludePeers))
-		for _, peer := range targetFilter.IncludePeers {
-			fc, ok := toDomainFolderChat(peer, usersByID, chatsByID)
-			if !ok {
-				continue
-			}
-			key := fmt.Sprintf("%s:%d", fc.PeerType, fc.PeerID)
-			if _, exists := seen[key]; exists {
-				continue
-			}
-			seen[key] = struct{}{}
-			chatsOut = append(chatsOut, fc)
+			results = append(results, domain.FolderChatMessages{
+				Chat:     chat,
+				Messages: msgs,
+			})
 		}
 
 		return nil
@@ -203,13 +207,102 @@ func (c *Client) ListFolderChats(ctx context.Context, folderName string) ([]doma
 		return nil, err
 	}
 
+	return results, nil
+}
+
+func (c *Client) listFolderChatsWithAPI(
+	ctx context.Context,
+	api *tg.Client,
+	folderName string,
+) ([]domain.FolderChat, error) {
+	filtersRes, err := api.MessagesGetDialogFilters(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("get dialog filters: %w", err)
+	}
+
+	var targetFilter *tg.DialogFilter
+	var availableTitles []string
+	normalizedTarget := normalizeFolderName(folderName)
+
+	for _, f := range filtersRes.Filters {
+		switch v := f.(type) {
+		case *tg.DialogFilter:
+			title := strings.TrimSpace(v.Title.Text)
+			if title != "" {
+				availableTitles = append(availableTitles, title)
+			}
+			if normalizeFolderName(title) == normalizedTarget {
+				targetFilter = v
+			}
+		case *tg.DialogFilterChatlist:
+			title := strings.TrimSpace(v.Title.Text)
+			if title != "" {
+				availableTitles = append(availableTitles, title+" (chatlist)")
+			}
+		}
+	}
+
+	if targetFilter == nil {
+		return nil, fmt.Errorf(
+			"folder %q not found in Telegram chat folders (found: %v)",
+			folderName,
+			availableTitles,
+		)
+	}
+
+	dialogPeers := make([]tg.InputDialogPeerClass, 0, len(targetFilter.IncludePeers))
+	for _, peer := range targetFilter.IncludePeers {
+		dialogPeers = append(dialogPeers, &tg.InputDialogPeer{Peer: peer})
+	}
+
+	dialogsRes, err := api.MessagesGetPeerDialogs(ctx, dialogPeers)
+	if err != nil {
+		return nil, fmt.Errorf("get peer dialogs: %w", err)
+	}
+
+	usersByID := make(map[int64]*tg.User, len(dialogsRes.Users))
+	for _, u := range dialogsRes.Users {
+		user, ok := u.(*tg.User)
+		if !ok {
+			continue
+		}
+		usersByID[user.ID] = user
+		c.cachePeer(domain.PeerTypeUser, user.ID, user.AccessHash)
+	}
+
+	chatsByID := make(map[int64]string, len(dialogsRes.Chats))
+	for _, ch := range dialogsRes.Chats {
+		switch v := ch.(type) {
+		case *tg.Chat:
+			chatsByID[v.ID] = v.Title
+			c.cachePeer(domain.PeerTypeChat, v.ID, 0)
+		case *tg.Channel:
+			chatsByID[v.ID] = v.Title
+			c.cachePeer(domain.PeerTypeChannel, v.ID, v.AccessHash)
+		}
+	}
+
+	seen := make(map[string]struct{}, len(targetFilter.IncludePeers))
+	chatsOut := make([]domain.FolderChat, 0, len(targetFilter.IncludePeers))
+	for _, peer := range targetFilter.IncludePeers {
+		fc, ok := toDomainFolderChat(peer, usersByID, chatsByID)
+		if !ok {
+			continue
+		}
+		key := fmt.Sprintf("%s:%d", fc.PeerType, fc.PeerID)
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		seen[key] = struct{}{}
+		chatsOut = append(chatsOut, fc)
+	}
+
 	return chatsOut, nil
 }
 
-// FetchNewMessages retrieves messages for a single chat after afterMsgID in chronological order.
-// When afterMsgID is 0, initialLimit caps how many recent messages are loaded on first scan.
-func (c *Client) FetchNewMessages(
+func (c *Client) fetchNewMessagesWithAPI(
 	ctx context.Context,
+	api *tg.Client,
 	chat domain.FolderChat,
 	afterMsgID int,
 	initialLimit int,
@@ -230,27 +323,21 @@ func (c *Client) FetchNewMessages(
 		Limit: limit,
 	}
 
-	var rawMessages []tg.MessageClass
-	err = c.withAuth(ctx, func(ctx context.Context, api *tg.Client) error {
-		res, err := api.MessagesGetHistory(ctx, req)
-		if err != nil {
-			return err
-		}
-
-		switch v := res.(type) {
-		case *tg.MessagesMessages:
-			rawMessages = v.Messages
-		case *tg.MessagesMessagesSlice:
-			rawMessages = v.Messages
-		case *tg.MessagesChannelMessages:
-			rawMessages = v.Messages
-		default:
-			return fmt.Errorf("unexpected messages history response type %T", res)
-		}
-		return nil
-	})
+	res, err := api.MessagesGetHistory(ctx, req)
 	if err != nil {
 		return nil, fmt.Errorf("get history for chat %d: %w", chat.PeerID, err)
+	}
+
+	var rawMessages []tg.MessageClass
+	switch v := res.(type) {
+	case *tg.MessagesMessages:
+		rawMessages = v.Messages
+	case *tg.MessagesMessagesSlice:
+		rawMessages = v.Messages
+	case *tg.MessagesChannelMessages:
+		rawMessages = v.Messages
+	default:
+		return nil, fmt.Errorf("unexpected messages history response type %T", res)
 	}
 
 	// Telegram returns messages newest-first; reverse to chronological order.
@@ -274,11 +361,23 @@ func (c *Client) FetchNewMessages(
 			}
 		}
 
+		text := strings.TrimSpace(msg.Message)
+		if text == "" && msg.Media != nil {
+			switch msg.Media.(type) {
+			case *tg.MessageMediaPhoto:
+				text = "[фото]"
+			case *tg.MessageMediaDocument:
+				text = "[документ/файл]"
+			default:
+				text = "[медиафайл]"
+			}
+		}
+
 		result = append(result, domain.Message{
 			ID:        msg.ID,
 			SenderID:  senderID,
 			Outgoing:  msg.Out,
-			Text:      msg.Message,
+			Text:      text,
 			Timestamp: time.Unix(int64(msg.Date), 0).UTC(),
 		})
 	}
