@@ -171,6 +171,36 @@ func (s *Store) ListActiveEmployees(ctx context.Context) ([]domain.Employee, err
 	return list, nil
 }
 
+func (s *Store) GetActiveEmployeeByChatID(ctx context.Context, chatID int64) (*domain.Employee, error) {
+	const q = `
+		SELECT id, full_name, role, telegram_chat_id, folder_name, session_path, is_active, created_at, updated_at
+		FROM employees
+		WHERE is_active = TRUE AND telegram_chat_id = $1
+	`
+
+	var emp domain.Employee
+	var roleStr string
+	err := s.pool.QueryRow(ctx, q, chatID).Scan(
+		&emp.ID,
+		&emp.FullName,
+		&roleStr,
+		&emp.TGChatID,
+		&emp.FolderName,
+		&emp.SessionPath,
+		&emp.IsActive,
+		&emp.CreatedAt,
+		&emp.UpdatedAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get active employee by chat id %d: %w", chatID, err)
+	}
+	emp.Role = domain.Role(roleStr)
+	return &emp, nil
+}
+
 func (s *Store) ListManagers(ctx context.Context) ([]domain.Employee, error) {
 	const q = `
 		SELECT id, full_name, role, telegram_chat_id, folder_name, session_path, is_active, created_at, updated_at

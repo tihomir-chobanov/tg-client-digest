@@ -10,15 +10,13 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
-	"time"
 
 	"github.com/tihomir-chobanov/tg-client-digest/internal/config"
-	"github.com/tihomir-chobanov/tg-client-digest/internal/digest"
 	"github.com/tihomir-chobanov/tg-client-digest/internal/domain"
 	"github.com/tihomir-chobanov/tg-client-digest/internal/notifier"
+	"github.com/tihomir-chobanov/tg-client-digest/internal/reader"
 	"github.com/tihomir-chobanov/tg-client-digest/internal/store"
 	"github.com/tihomir-chobanov/tg-client-digest/internal/summarizer"
-	"github.com/tihomir-chobanov/tg-client-digest/internal/tgclient"
 )
 
 func main() {
@@ -78,37 +76,15 @@ func main() {
 	var allReports []domain.DigestReport
 
 	for _, emp := range employees {
-		folderName := strings.TrimSpace(emp.FolderName)
-		if folderName == "" {
-			folderName = cfg.TGFolderName
-		}
-
-		sessionPath := strings.TrimSpace(emp.SessionPath)
-		if sessionPath == "" {
-			sessionPath = cfg.TGSession
-		}
-
-		tgClient := tgclient.New(cfg.TGAPIID, cfg.TGAPIHash, cfg.TGPhone, sessionPath)
-
-		svc := digest.NewService(tgClient, db, sum, digest.Options{
-			FolderName:         folderName,
-			InitialMessagePool: 10,
-			StepDelay:          150 * time.Millisecond,
-		})
-
-		report, err := svc.Run(ctx, emp.ID)
+		report, err := reader.RunEmployee(ctx, cfg, db, sum, emp)
 		if err != nil {
 			log.Printf("employee %d (%s): digest run error: %v", emp.ID, emp.FullName, err)
 			if report != nil {
-				report.EmployeeID = emp.ID
-				report.EmployeeName = emp.FullName
 				allReports = append(allReports, *report)
 			}
 			continue
 		}
 
-		report.EmployeeID = emp.ID
-		report.EmployeeName = emp.FullName
 		allReports = append(allReports, *report)
 
 		if !*jsonOut {

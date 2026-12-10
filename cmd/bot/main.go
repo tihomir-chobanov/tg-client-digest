@@ -11,8 +11,12 @@ import (
 
 	"github.com/tihomir-chobanov/tg-client-digest/internal/botapi"
 	"github.com/tihomir-chobanov/tg-client-digest/internal/config"
+	"github.com/tihomir-chobanov/tg-client-digest/internal/domain"
+	"github.com/tihomir-chobanov/tg-client-digest/internal/notifier"
 	"github.com/tihomir-chobanov/tg-client-digest/internal/onboarding"
+	"github.com/tihomir-chobanov/tg-client-digest/internal/reader"
 	"github.com/tihomir-chobanov/tg-client-digest/internal/store"
+	"github.com/tihomir-chobanov/tg-client-digest/internal/summarizer"
 )
 
 func main() {
@@ -46,7 +50,15 @@ func main() {
 	}
 
 	bot := botapi.New(cfg.TGBotToken)
-	svc := onboarding.New(bot, db, cfg.TGAPIID, cfg.TGAPIHash, sessionsDir)
+	var sum domain.Summarizer
+	if cfg.LLMAPIKey != "" {
+		sum = summarizer.NewOpenAICompat(cfg.LLMBaseURL, cfg.LLMAPIKey, cfg.LLMModel)
+	}
+	digestSender := notifier.NewTelegramBot(cfg.TGBotToken)
+	runDigest := func(ctx context.Context, employee domain.Employee) (*domain.DigestReport, error) {
+		return reader.RunEmployee(ctx, cfg, db, sum, employee)
+	}
+	svc := onboarding.New(bot, db, cfg.TGAPIID, cfg.TGAPIHash, sessionsDir, runDigest, digestSender)
 
 	if err := svc.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
 		log.Fatalf("onboarding bot stopped: %v", err)

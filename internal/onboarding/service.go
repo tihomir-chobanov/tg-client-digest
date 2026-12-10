@@ -23,20 +23,30 @@ import (
 )
 
 const (
-	loginTimeout  = 5 * time.Minute
-	inviteTTL     = 24 * time.Hour
-	pollSeconds   = 30
-	defaultFolder = "Clients"
-	maxNameRunes  = 100
-	replyTimeout  = 10 * time.Second
+	loginTimeout      = 5 * time.Minute
+	inviteTTL         = 24 * time.Hour
+	pollSeconds       = 30
+	defaultFolder     = "Clients"
+	maxNameRunes      = 100
+	replyTimeout      = 10 * time.Second
+	digestSendTimeout = 2 * time.Minute
 )
 
 // Store is the persistence port required by the onboarding service.
 type Store interface {
 	IsActiveManager(ctx context.Context, chatID int64) (bool, error)
+	GetActiveEmployeeByChatID(ctx context.Context, chatID int64) (*domain.Employee, error)
+	ListActiveEmployees(ctx context.Context) ([]domain.Employee, error)
 	CreateInvite(ctx context.Context, inv domain.Invite) error
 	GetValidInvite(ctx context.Context, token string) (*domain.Invite, error)
 	CompleteRegistration(ctx context.Context, token string, emp domain.Employee) (int64, error)
+}
+
+type DigestRunner func(context.Context, domain.Employee) (*domain.DigestReport, error)
+
+type DigestSender interface {
+	SendReport(ctx context.Context, chatID int64, report domain.DigestReport) error
+	SendManagerDigest(ctx context.Context, chatID int64, reports []domain.DigestReport) error
 }
 
 type step int
@@ -58,26 +68,39 @@ type pending struct {
 }
 
 type Service struct {
-	bot         *botapi.Client
-	store       Store
-	apiID       int
-	apiHash     string
-	sessionsDir string
+	bot          *botapi.Client
+	store        Store
+	apiID        int
+	apiHash      string
+	sessionsDir  string
+	runDigest    DigestRunner
+	digestSender DigestSender
 
 	username string
 
-	mu      sync.Mutex
-	pending map[int64]*pending
+	mu            sync.Mutex
+	pending       map[int64]*pending
+	digestRunning map[int64]struct{}
 }
 
-func New(bot *botapi.Client, store Store, apiID int, apiHash, sessionsDir string) *Service {
+func New(
+	bot *botapi.Client,
+	store Store,
+	apiID int,
+	apiHash, sessionsDir string,
+	runDigest DigestRunner,
+	digestSender DigestSender,
+) *Service {
 	return &Service{
-		bot:         bot,
-		store:       store,
-		apiID:       apiID,
-		apiHash:     apiHash,
-		sessionsDir: sessionsDir,
-		pending:     make(map[int64]*pending),
+		bot:           bot,
+		store:         store,
+		apiID:         apiID,
+		apiHash:       apiHash,
+		sessionsDir:   sessionsDir,
+		runDigest:     runDigest,
+		digestSender:  digestSender,
+		pending:       make(map[int64]*pending),
+		digestRunning: make(map[int64]struct{}),
 	}
 }
 
@@ -131,6 +154,10 @@ func (s *Service) handleMessage(ctx context.Context, m botapi.Message) {
 	switch cmd {
 	case "/invite":
 		s.handleInvite(ctx, chatID, args)
+	case "/digest":
+		s.handleDigest(ctx, chatID)
+	case "/help":
+		s.handleHelp(ctx, chatID)
 	case "/start":
 		s.handleStart(ctx, chatID, args)
 	case "/confirm":
@@ -139,6 +166,138 @@ func (s *Service) handleMessage(ctx context.Context, m botapi.Message) {
 		s.handleCancel(chatID)
 	default:
 		s.handleFreeText(chatID, m.MessageID, text)
+	}
+}
+
+func (s *Service) handleHelp(ctx context.Context, chatID int64) {
+	employee, err := s.store.GetActiveEmployeeByChatID(ctx, chatID)
+	if err != nil {
+		log.Printf("chat %d: load employee for help: %v", chatID, err)
+		s.reply(chatID, msgFailed)
+		return
+	}
+	if employee == nil {
+		s.reply(chatID, msgUnregisteredHelp)
+		return
+	}
+	switch employee.Role {
+	case domain.RoleManager:
+		s.reply(chatID, msgManagerHelp)
+	case domain.RoleEmployee:
+		s.reply(chatID, msgEmployeeHelp)
+	default:
+		s.reply(chatID, msgDigestForbidden)
+	}
+}
+
+func (s *Service) handleDigest(ctx context.Context, chatID int64) {
+	if s.runDigest == nil || s.digestSender == nil {
+		s.reply(chatID, msgDigestUnavailable)
+		return
+	}
+
+	requester, err := s.store.GetActiveEmployeeByChatID(ctx, chatID)
+	if err != nil {
+		log.Printf("chat %d: load employee for digest: %v", chatID, err)
+		s.reply(chatID, msgFailed)
+		return
+	}
+	if requester == nil {
+		s.reply(chatID, msgDigestForbidden)
+		return
+	}
+
+	activeEmployees := []domain.Employee{*requester}
+	if requester.Role == domain.RoleManager {
+		activeEmployees, err = s.store.ListActiveEmployees(ctx)
+		if err != nil {
+			log.Printf("chat %d: list employees for manager digest: %v", chatID, err)
+			s.reply(chatID, msgFailed)
+			return
+		}
+	} else if requester.Role != domain.RoleEmployee {
+		s.reply(chatID, msgDigestForbidden)
+		return
+	}
+	employees := selectDigestEmployees(*requester, activeEmployees)
+	if len(employees) == 0 {
+		s.reply(chatID, msgDigestFailed)
+		return
+	}
+
+	if !s.reserveDigestRuns(employees) {
+		s.reply(chatID, msgDigestBusy)
+		return
+	}
+	s.reply(chatID, msgDigestStarting)
+
+	go func() {
+		defer s.releaseDigestRuns(employees)
+		reports := make([]domain.DigestReport, 0, len(employees))
+		for _, employee := range employees {
+			if ctx.Err() != nil {
+				break
+			}
+			report, runErr := s.runDigest(ctx, employee)
+			if runErr != nil {
+				log.Printf("employee %d (%s): bot digest run error: %v", employee.ID, employee.FullName, runErr)
+			}
+			if report != nil {
+				reports = append(reports, *report)
+			}
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		if len(reports) == 0 {
+			s.reply(chatID, msgDigestFailed)
+			return
+		}
+
+		sendCtx, cancel := context.WithTimeout(context.Background(), digestSendTimeout)
+		defer cancel()
+		var sendErr error
+		if requester.Role == domain.RoleManager {
+			sendErr = s.digestSender.SendManagerDigest(sendCtx, chatID, reports)
+		} else {
+			sendErr = s.digestSender.SendReport(sendCtx, chatID, reports[0])
+		}
+		if sendErr != nil {
+			log.Printf("chat %d: send requested digest: %v", chatID, sendErr)
+			s.reply(chatID, msgDigestFailed)
+		}
+	}()
+}
+
+func selectDigestEmployees(requester domain.Employee, activeEmployees []domain.Employee) []domain.Employee {
+	if requester.Role == domain.RoleManager {
+		return activeEmployees
+	}
+	if requester.Role == domain.RoleEmployee {
+		return []domain.Employee{requester}
+	}
+	return nil
+}
+
+func (s *Service) reserveDigestRuns(employees []domain.Employee) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, employee := range employees {
+		if _, running := s.digestRunning[employee.ID]; running {
+			return false
+		}
+	}
+	for _, employee := range employees {
+		s.digestRunning[employee.ID] = struct{}{}
+	}
+	return true
+}
+
+func (s *Service) releaseDigestRuns(employees []domain.Employee) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, employee := range employees {
+		delete(s.digestRunning, employee.ID)
 	}
 }
 
