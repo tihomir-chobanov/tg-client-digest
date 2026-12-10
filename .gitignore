@@ -1,6 +1,7 @@
 .env
 *.session
 sessions/
+session.json
 *.db
 *.sqlite
 bin/
