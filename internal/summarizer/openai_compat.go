@@ -118,32 +118,9 @@ func (c *Client) SummarizeChat(
 		return domain.ChatSummaryResult{}, fmt.Errorf("marshal llm request: %w", err)
 	}
 
-	req, err := http.NewRequestWithContext(
-		ctx,
-		http.MethodPost,
-		c.baseURL+"/chat/completions",
-		bytes.NewReader(payload),
-	)
+	rawBody, err := c.postWithRetry(ctx, payload)
 	if err != nil {
-		return domain.ChatSummaryResult{}, fmt.Errorf("create llm http request: %w", err)
-	}
-
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+c.apiKey)
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return domain.ChatSummaryResult{}, fmt.Errorf("call llm api: %w", err)
-	}
-	defer resp.Body.Close()
-
-	rawBody, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return domain.ChatSummaryResult{}, fmt.Errorf("read llm response: %w", err)
-	}
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return domain.ChatSummaryResult{}, fmt.Errorf("llm api status %d: %s", resp.StatusCode, strings.TrimSpace(string(rawBody)))
+		return domain.ChatSummaryResult{}, err
 	}
 
 	var apiResp chatCompletionResponse
@@ -227,4 +204,76 @@ func normalizeStage(stage domain.Stage, prev *domain.ChatState) domain.Stage {
 		}
 		return domain.StageNew
 	}
+}
+
+const maxLLMAttempts = 3
+
+// postWithRetry retries transient failures (network errors, 429 and 5xx) with a short backoff.
+func (c *Client) postWithRetry(ctx context.Context, payload []byte) ([]byte, error) {
+	var lastErr error
+	for attempt := 0; attempt < maxLLMAttempts; attempt++ {
+		if attempt > 0 {
+			delay := time.Duration(attempt) * 3 * time.Second // 3s, then 6s
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(delay):
+			}
+		}
+
+		raw, status, err := c.post(ctx, payload)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			lastErr = err
+			continue
+		}
+		if status >= 200 && status < 300 {
+			return raw, nil
+		}
+
+		lastErr = fmt.Errorf("llm api status %d: %s", status, truncate(strings.TrimSpace(string(raw)), 200))
+		if !isRetryableStatus(status) {
+			return nil, lastErr
+		}
+	}
+	return nil, lastErr
+}
+
+func (c *Client) post(ctx context.Context, payload []byte) ([]byte, int, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/chat/completions", bytes.NewReader(payload))
+	if err != nil {
+		return nil, 0, fmt.Errorf("create llm http request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+c.apiKey)
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, 0, fmt.Errorf("call llm api: %w", err)
+	}
+	defer resp.Body.Close()
+
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return nil, 0, fmt.Errorf("read llm response: %w", err)
+	}
+	return raw, resp.StatusCode, nil
+}
+
+func isRetryableStatus(code int) bool {
+	switch code {
+	case 429, 500, 502, 503, 504:
+		return true
+	}
+	return false
+}
+
+func truncate(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n]) + "…"
 }

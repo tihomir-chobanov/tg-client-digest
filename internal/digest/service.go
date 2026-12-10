@@ -213,13 +213,15 @@ func (s *Service) applyChatBatch(
 		if sumErr != nil {
 			report.Run.Status = domain.RunStatusPartialError
 			report.Run.ErrorMessage = fmt.Sprintf("summarize chat %d (%s): %v", b.chat.PeerID, b.chat.Title, sumErr)
-		} else {
-			if res.Stage != "" {
-				stage = res.Stage
-			}
-			if res.Summary != "" {
-				summary = res.Summary
-			}
+			// Do not advance last_msg_id: these messages must be summarized on the next run.
+			return
+		}
+
+		if res.Stage != "" {
+			stage = res.Stage
+		}
+		if res.Summary != "" {
+			summary = res.Summary
 		}
 	}
 

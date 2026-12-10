@@ -24,7 +24,20 @@ import (
 func main() {
 	jsonOut := flag.Bool("json", false, "print digest reports as JSON")
 	notifyOut := flag.Bool("notify", true, "send digest reports via Telegram bot when configured")
+	audience := flag.String("audience", "all", "who receives Telegram reports: all | managers | employees")
 	flag.Parse()
+
+	var sendToEmployees, sendToManagers bool
+	switch strings.ToLower(strings.TrimSpace(*audience)) {
+	case "all":
+		sendToEmployees, sendToManagers = true, true
+	case "managers":
+		sendToManagers = true
+	case "employees":
+		sendToEmployees = true
+	default:
+		log.Fatalf("invalid -audience %q: use all, managers or employees", *audience)
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -127,7 +140,7 @@ func main() {
 		// Avoid sending a duplicate personal digest to managers (they receive the consolidated report).
 		isManager := emp.Role == domain.RoleManager
 
-		if botNotifier != nil && !isManager && emp.TGChatID != nil && *emp.TGChatID != 0 {
+		if botNotifier != nil && sendToEmployees && !isManager && emp.TGChatID != nil && *emp.TGChatID != 0 {
 			if sendErr := botNotifier.SendReport(ctx, *emp.TGChatID, *report); sendErr != nil {
 				log.Printf("employee %d (%s): send personal report error: %v", emp.ID, emp.FullName, sendErr)
 			}
@@ -135,7 +148,7 @@ func main() {
 	}
 
 	// Send consolidated report to all active managers.
-	if botNotifier != nil && len(allReports) > 0 {
+	if botNotifier != nil && sendToManagers && len(allReports) > 0 {
 		managers, err := db.ListManagers(ctx)
 		if err != nil {
 			log.Printf("list managers error: %v", err)
