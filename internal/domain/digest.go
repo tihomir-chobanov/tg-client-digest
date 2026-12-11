@@ -45,7 +45,7 @@ type ChatReader interface {
 }
 
 type StateRepository interface {
-	GetChatState(ctx context.Context, employeeID, peerID int64) (*ChatState, error)
+	GetChatState(ctx context.Context, viewerEmployeeID, employeeID, peerID int64) (*ChatState, error)
 	UpsertChatState(ctx context.Context, state ChatState) error
 	RecordDigestRun(ctx context.Context, run DigestRun) error
 }
@@ -57,6 +57,3 @@ type Summarizer interface {
 type Notifier interface {
 	SendReport(ctx context.Context, chatID int64, report DigestReport) error
 }
-
-
-

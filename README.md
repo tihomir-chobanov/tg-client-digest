@@ -176,7 +176,7 @@ Copy `.env.example` to `.env` and configure:
 
 **5. Request a Digest from the Bot**
 
-Registered employees can send `/digest` to generate and receive a report for their own Telegram chats. Managers can send `/digest` to run the reader across all active employees and receive the consolidated report. `/help` lists the commands available to the current role. Access is determined from the active employee role in the database.
+Registered employees can send `/go` to generate and receive a report for their own Telegram chats. Managers can send `/go` to run the reader across all active employees and receive the consolidated report. `/help` lists the commands available to the current role. Access is determined from the active employee role in the database.
 
 The CLI remains available for scheduled or manual runs:
 

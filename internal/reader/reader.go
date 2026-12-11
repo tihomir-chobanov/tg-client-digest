@@ -17,6 +17,7 @@ func RunEmployee(
 	repo domain.StateRepository,
 	summarizer domain.Summarizer,
 	emp domain.Employee,
+	viewerEmployeeIDs ...int64,
 ) (*domain.DigestReport, error) {
 	folderName := strings.TrimSpace(emp.FolderName)
 	if folderName == "" {
@@ -35,7 +36,11 @@ func RunEmployee(
 		StepDelay:          150 * time.Millisecond,
 	})
 
-	report, err := service.Run(ctx, emp.ID)
+	viewerEmployeeID := emp.ID
+	if len(viewerEmployeeIDs) > 0 && viewerEmployeeIDs[0] != 0 {
+		viewerEmployeeID = viewerEmployeeIDs[0]
+	}
+	report, err := service.RunFor(ctx, emp.ID, viewerEmployeeID)
 	if report != nil {
 		report.EmployeeID = emp.ID
 		report.EmployeeName = emp.FullName

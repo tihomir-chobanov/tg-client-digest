@@ -42,7 +42,7 @@ type Store interface {
 	CompleteRegistration(ctx context.Context, token string, emp domain.Employee) (int64, error)
 }
 
-type DigestRunner func(context.Context, domain.Employee) (*domain.DigestReport, error)
+type DigestRunner func(context.Context, domain.Employee, int64) (*domain.DigestReport, error)
 
 type DigestSender interface {
 	SendReport(ctx context.Context, chatID int64, report domain.DigestReport) error
@@ -154,7 +154,7 @@ func (s *Service) handleMessage(ctx context.Context, m botapi.Message) {
 	switch cmd {
 	case "/invite":
 		s.handleInvite(ctx, chatID, args)
-	case "/digest":
+	case "/go":
 		s.handleDigest(ctx, chatID)
 	case "/help":
 		s.handleHelp(ctx, chatID)
@@ -238,7 +238,7 @@ func (s *Service) handleDigest(ctx context.Context, chatID int64) {
 			if ctx.Err() != nil {
 				break
 			}
-			report, runErr := s.runDigest(ctx, employee)
+			report, runErr := s.runDigest(ctx, employee, requester.ID)
 			if runErr != nil {
 				log.Printf("employee %d (%s): bot digest run error: %v", employee.ID, employee.FullName, runErr)
 			}

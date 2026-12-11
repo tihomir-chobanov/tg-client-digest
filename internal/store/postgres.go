@@ -33,18 +33,19 @@ func (s *Store) Close() {
 	}
 }
 
-func (s *Store) GetChatState(ctx context.Context, employeeID, peerID int64) (*domain.ChatState, error) {
+func (s *Store) GetChatState(ctx context.Context, viewerEmployeeID, employeeID, peerID int64) (*domain.ChatState, error) {
 	const q = `
-		SELECT employee_id, peer_id, peer_type, title, last_msg_id, stage, last_summary, last_activity_at
+		SELECT viewer_employee_id, employee_id, peer_id, peer_type, title, last_msg_id, stage, last_summary, last_activity_at
 		FROM client_chats
-		WHERE employee_id = $1 AND peer_id = $2
+		WHERE viewer_employee_id = $1 AND employee_id = $2 AND peer_id = $3
 	`
 
 	var state domain.ChatState
 	var stageStr string
 	var lastActivity *time.Time
 
-	err := s.pool.QueryRow(ctx, q, employeeID, peerID).Scan(
+	err := s.pool.QueryRow(ctx, q, viewerEmployeeID, employeeID, peerID).Scan(
+		&state.ViewerEmployeeID,
 		&state.EmployeeID,
 		&state.PeerID,
 		&state.PeerType,
@@ -69,10 +70,10 @@ func (s *Store) GetChatState(ctx context.Context, employeeID, peerID int64) (*do
 func (s *Store) UpsertChatState(ctx context.Context, state domain.ChatState) error {
 	const q = `
 		INSERT INTO client_chats (
-			employee_id, peer_id, peer_type, title, last_msg_id, stage, last_summary, last_activity_at, updated_at
+			viewer_employee_id, employee_id, peer_id, peer_type, title, last_msg_id, stage, last_summary, last_activity_at, updated_at
 		)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW())
-		ON CONFLICT (employee_id, peer_id) DO UPDATE SET
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NOW())
+		ON CONFLICT (viewer_employee_id, employee_id, peer_id) DO UPDATE SET
 			peer_type = EXCLUDED.peer_type,
 			title = EXCLUDED.title,
 			last_msg_id = GREATEST(client_chats.last_msg_id, EXCLUDED.last_msg_id),
@@ -91,6 +92,7 @@ func (s *Store) UpsertChatState(ctx context.Context, state domain.ChatState) err
 	_, err := s.pool.Exec(
 		ctx,
 		q,
+		state.ViewerEmployeeID,
 		state.EmployeeID,
 		state.PeerID,
 		state.PeerType,

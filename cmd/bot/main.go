@@ -55,8 +55,8 @@ func main() {
 		sum = summarizer.NewOpenAICompat(cfg.LLMBaseURL, cfg.LLMAPIKey, cfg.LLMModel)
 	}
 	digestSender := notifier.NewTelegramBot(cfg.TGBotToken)
-	runDigest := func(ctx context.Context, employee domain.Employee) (*domain.DigestReport, error) {
-		return reader.RunEmployee(ctx, cfg, db, sum, employee)
+	runDigest := func(ctx context.Context, employee domain.Employee, viewerEmployeeID int64) (*domain.DigestReport, error) {
+		return reader.RunEmployee(ctx, cfg, db, sum, employee, viewerEmployeeID)
 	}
 	svc := onboarding.New(bot, db, cfg.TGAPIID, cfg.TGAPIHash, sessionsDir, runDigest, digestSender)
 

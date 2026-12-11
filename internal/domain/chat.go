@@ -44,15 +44,16 @@ type Message struct {
 }
 
 type ChatState struct {
-	EmployeeID     int64
-	PeerID         int64
-	PeerType       PeerType
-	Title          string
-	LastMsgID      int
-	Stage          Stage
-	LastSummary    string
-	LastActivityAt *time.Time
-	UpdatedAt      time.Time
+	ViewerEmployeeID int64
+	EmployeeID       int64
+	PeerID           int64
+	PeerType         PeerType
+	Title            string
+	LastMsgID        int
+	Stage            Stage
+	LastSummary      string
+	LastActivityAt   *time.Time
+	UpdatedAt        time.Time
 }
 
 type ChatSummaryResult struct {

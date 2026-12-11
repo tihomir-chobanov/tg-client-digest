@@ -53,6 +53,13 @@ func NewService(
 
 // Run executes one incremental digest pass across all chats in the configured folder for a given employee.
 func (s *Service) Run(ctx context.Context, employeeID int64) (*domain.DigestReport, error) {
+	return s.RunFor(ctx, employeeID, employeeID)
+}
+
+// RunFor executes a digest for one employee account as viewed by viewerEmployeeID.
+// Read cursors are isolated per viewer so an employee and a manager do not consume
+// the same new-message state from each other's /go requests.
+func (s *Service) RunFor(ctx context.Context, employeeID, viewerEmployeeID int64) (*domain.DigestReport, error) {
 	report := &domain.DigestReport{
 		EmployeeID: employeeID,
 		FolderName: s.opts.FolderName,
@@ -74,7 +81,7 @@ func (s *Service) Run(ctx context.Context, employeeID int64) (*domain.DigestRepo
 			s.opts.InitialMessagePool,
 			s.opts.StepDelay,
 			func(ctx context.Context, chat domain.FolderChat) (int, error) {
-				prevState, stateErr := s.repo.GetChatState(ctx, employeeID, chat.PeerID)
+				prevState, stateErr := s.repo.GetChatState(ctx, viewerEmployeeID, employeeID, chat.PeerID)
 				if stateErr != nil {
 					return 0, stateErr
 				}
@@ -130,7 +137,7 @@ func (s *Service) Run(ctx context.Context, employeeID int64) (*domain.DigestRepo
 				}
 			}
 
-			prevState, err := s.repo.GetChatState(ctx, employeeID, chat.PeerID)
+			prevState, err := s.repo.GetChatState(ctx, viewerEmployeeID, employeeID, chat.PeerID)
 			if err != nil {
 				report.Run.Status = domain.RunStatusPartialError
 				report.Run.ErrorMessage = fmt.Sprintf("chat %d (%s): %v", chat.PeerID, chat.Title, err)
@@ -165,7 +172,7 @@ func (s *Service) Run(ctx context.Context, employeeID int64) (*domain.DigestRepo
 			return report, ctx.Err()
 		}
 
-		s.applyChatBatch(ctx, employeeID, report, b)
+		s.applyChatBatch(ctx, employeeID, viewerEmployeeID, report, b)
 	}
 
 	if err := s.repo.RecordDigestRun(ctx, report.Run); err != nil {
@@ -178,6 +185,7 @@ func (s *Service) Run(ctx context.Context, employeeID int64) (*domain.DigestRepo
 func (s *Service) applyChatBatch(
 	ctx context.Context,
 	employeeID int64,
+	viewerEmployeeID int64,
 	report *domain.DigestReport,
 	b fetchedChatBatch,
 ) {
@@ -226,14 +234,15 @@ func (s *Service) applyChatBatch(
 	}
 
 	nextState := domain.ChatState{
-		EmployeeID:     employeeID,
-		PeerID:         b.chat.PeerID,
-		PeerType:       b.chat.PeerType,
-		Title:          b.chat.Title,
-		LastMsgID:      maxMsgID,
-		Stage:          stage,
-		LastSummary:    summary,
-		LastActivityAt: lastActive,
+		ViewerEmployeeID: viewerEmployeeID,
+		EmployeeID:       employeeID,
+		PeerID:           b.chat.PeerID,
+		PeerType:         b.chat.PeerType,
+		Title:            b.chat.Title,
+		LastMsgID:        maxMsgID,
+		Stage:            stage,
+		LastSummary:      summary,
+		LastActivityAt:   lastActive,
 	}
 
 	if err := s.repo.UpsertChatState(ctx, nextState); err != nil {
