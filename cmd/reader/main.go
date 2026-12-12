@@ -19,22 +19,29 @@ import (
 	"github.com/tihomir-chobanov/tg-client-digest/internal/summarizer"
 )
 
+// parseAudience converts the CLI audience value into notification flags.
+func parseAudience(audience string) (sendToEmployees, sendToManagers bool, err error) {
+	switch strings.ToLower(strings.TrimSpace(audience)) {
+	case "all":
+		return true, true, nil
+	case "managers":
+		return false, true, nil
+	case "employees":
+		return true, false, nil
+	default:
+		return false, false, fmt.Errorf("invalid -audience %q: use all, managers or employees", audience)
+	}
+}
+
 func main() {
 	jsonOut := flag.Bool("json", false, "print digest reports as JSON")
 	notifyOut := flag.Bool("notify", true, "send digest reports via Telegram bot when configured")
 	audience := flag.String("audience", "all", "who receives Telegram reports: all | managers | employees")
 	flag.Parse()
 
-	var sendToEmployees, sendToManagers bool
-	switch strings.ToLower(strings.TrimSpace(*audience)) {
-	case "all":
-		sendToEmployees, sendToManagers = true, true
-	case "managers":
-		sendToManagers = true
-	case "employees":
-		sendToEmployees = true
-	default:
-		log.Fatalf("invalid -audience %q: use all, managers or employees", *audience)
+	sendToEmployees, sendToManagers, err := parseAudience(*audience)
+	if err != nil {
+		log.Fatal(err)
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

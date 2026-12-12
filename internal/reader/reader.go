@@ -19,15 +19,7 @@ func RunEmployee(
 	emp domain.Employee,
 	viewerEmployeeIDs ...int64,
 ) (*domain.DigestReport, error) {
-	folderName := strings.TrimSpace(emp.FolderName)
-	if folderName == "" {
-		folderName = cfg.TGFolderName
-	}
-
-	sessionPath := strings.TrimSpace(emp.SessionPath)
-	if sessionPath == "" {
-		sessionPath = cfg.TGSession
-	}
+	folderName, sessionPath := resolveDigestPaths(cfg, emp)
 
 	client := tgclient.New(cfg.TGAPIID, cfg.TGAPIHash, cfg.TGPhone, sessionPath)
 	service := digest.NewService(client, repo, summarizer, digest.Options{
@@ -46,4 +38,19 @@ func RunEmployee(
 		report.EmployeeName = emp.FullName
 	}
 	return report, err
+}
+
+// resolveDigestPaths chooses an employee-specific folder/session when set,
+// otherwise falling back to the global configuration values.
+func resolveDigestPaths(cfg *config.Config, emp domain.Employee) (folderName, sessionPath string) {
+	folderName = strings.TrimSpace(emp.FolderName)
+	if folderName == "" {
+		folderName = cfg.TGFolderName
+	}
+
+	sessionPath = strings.TrimSpace(emp.SessionPath)
+	if sessionPath == "" {
+		sessionPath = cfg.TGSession
+	}
+	return folderName, sessionPath
 }

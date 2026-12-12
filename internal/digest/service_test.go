@@ -1,0 +1,188 @@
+package digest
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"testing"
+	"time"
+
+	"github.com/tihomir-chobanov/tg-client-digest/internal/domain"
+)
+
+type testBatchReader struct {
+	chat         domain.FolderChat
+	afterByKey   map[string]int
+	messages     []domain.Message
+	requestedIDs []int
+}
+
+func (r *testBatchReader) FetchFolderActivity(
+	ctx context.Context,
+	folderName string,
+	initialLimit int,
+	stepDelay time.Duration,
+	afterMsgIDForChat func(context.Context, domain.FolderChat) (int, error),
+) ([]domain.FolderChatMessages, error) {
+	after, err := afterMsgIDForChat(ctx, r.chat)
+	if err != nil {
+		return nil, err
+	}
+	r.requestedIDs = append(r.requestedIDs, after)
+	return []domain.FolderChatMessages{{Chat: r.chat, Messages: r.messages}}, nil
+}
+
+func (r *testBatchReader) ListFolderChats(ctx context.Context, folderName string) ([]domain.FolderChat, error) {
+	return []domain.FolderChat{r.chat}, nil
+}
+
+func (r *testBatchReader) FetchNewMessages(
+	ctx context.Context,
+	chat domain.FolderChat,
+	afterMsgID int,
+	initialLimit int,
+) ([]domain.Message, error) {
+	r.requestedIDs = append(r.requestedIDs, afterMsgID)
+	return r.messages, nil
+}
+
+type testStateRepo struct {
+	states     map[string]*domain.ChatState
+	upserts    []domain.ChatState
+	digestRuns []domain.DigestRun
+	getErr     error
+	upsertErr  error
+}
+
+func stateKey(viewerEmployeeID, employeeID, peerID int64) string {
+	return fmt.Sprintf("%d:%d:%d", viewerEmployeeID, employeeID, peerID)
+}
+
+func (r *testStateRepo) GetChatState(ctx context.Context, viewerEmployeeID, employeeID, peerID int64) (*domain.ChatState, error) {
+	if r.getErr != nil {
+		return nil, r.getErr
+	}
+	if state := r.states[stateKey(viewerEmployeeID, employeeID, peerID)]; state != nil {
+		copy := *state
+		return &copy, nil
+	}
+	return nil, nil
+}
+
+func (r *testStateRepo) UpsertChatState(ctx context.Context, state domain.ChatState) error {
+	if r.upsertErr != nil {
+		return r.upsertErr
+	}
+	r.upserts = append(r.upserts, state)
+	r.states[stateKey(state.ViewerEmployeeID, state.EmployeeID, state.PeerID)] = &state
+	return nil
+}
+
+func (r *testStateRepo) RecordDigestRun(ctx context.Context, run domain.DigestRun) error {
+	r.digestRuns = append(r.digestRuns, run)
+	return nil
+}
+
+type testSummarizer struct {
+	result domain.ChatSummaryResult
+	err    error
+	calls  int
+}
+
+// SummarizeChat provides a deterministic summarizer implementation for digest tests.
+func (s *testSummarizer) SummarizeChat(
+	ctx context.Context,
+	chat domain.FolderChat,
+	previousState *domain.ChatState,
+	messages []domain.Message,
+) (domain.ChatSummaryResult, error) {
+	s.calls++
+	return s.result, s.err
+}
+
+// TestRunForKeepsMessageCursorsSeparatePerViewer verifies that employee and manager
+// viewers maintain independent last-message cursors for the same source employee.
+func TestRunForKeepsMessageCursorsSeparatePerViewer(t *testing.T) {
+	chat := domain.FolderChat{PeerID: 100, PeerType: domain.PeerTypeUser, Title: "Client"}
+	repo := &testStateRepo{states: make(map[string]*domain.ChatState)}
+	repo.states[stateKey(20, 10, chat.PeerID)] = &domain.ChatState{
+		ViewerEmployeeID: 20,
+		EmployeeID:       10,
+		PeerID:           chat.PeerID,
+		LastMsgID:        120,
+		Stage:            domain.StageWaitingUs,
+	}
+	repo.states[stateKey(30, 10, chat.PeerID)] = &domain.ChatState{
+		ViewerEmployeeID: 30,
+		EmployeeID:       10,
+		PeerID:           chat.PeerID,
+		LastMsgID:        100,
+		Stage:            domain.StageWaitingClient,
+	}
+
+	reader := &testBatchReader{
+		chat: chat,
+		messages: []domain.Message{{
+			ID:        121,
+			Text:      "new message",
+			Timestamp: time.Unix(1700000000, 0).UTC(),
+		}},
+	}
+	service := NewService(reader, repo, nil, Options{FolderName: "Clients", InitialMessagePool: 10})
+
+	report, err := service.RunFor(context.Background(), 10, 20)
+	if err != nil {
+		t.Fatalf("RunFor: %v", err)
+	}
+	if len(reader.requestedIDs) != 1 || reader.requestedIDs[0] != 120 {
+		t.Fatalf("first cursor requests = %v, want [120]", reader.requestedIDs)
+	}
+	if len(report.Items) != 1 {
+		t.Fatalf("first report items = %d, want 1", len(report.Items))
+	}
+
+	reader.requestedIDs = nil
+	_, err = service.RunFor(context.Background(), 10, 30)
+	if err != nil {
+		t.Fatalf("RunFor second viewer: %v", err)
+	}
+	if len(reader.requestedIDs) != 1 || reader.requestedIDs[0] != 100 {
+		t.Fatalf("second cursor requests = %v, want [100]", reader.requestedIDs)
+	}
+	if len(repo.upserts) != 2 {
+		t.Fatalf("upsert count = %d, want 2", len(repo.upserts))
+	}
+}
+
+// TestSummarizerFailureDoesNotAdvanceCursor verifies that LLM failures keep
+// unprocessed messages pending so the same cursor can be summarized on the next run.
+func TestSummarizerFailureDoesNotAdvanceCursor(t *testing.T) {
+	chat := domain.FolderChat{PeerID: 200, PeerType: domain.PeerTypeChat, Title: "Group"}
+	repo := &testStateRepo{
+		states: map[string]*domain.ChatState{},
+	}
+	reader := &testBatchReader{
+		chat: chat,
+		messages: []domain.Message{{
+			ID:        50,
+			Text:      "cannot summarize yet",
+			Timestamp: time.Unix(1700000100, 0).UTC(),
+		}},
+	}
+	sum := &testSummarizer{err: errors.New("LLM unavailable")}
+	service := NewService(reader, repo, sum, Options{FolderName: "Clients"})
+
+	report, err := service.Run(context.Background(), 10)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(repo.upserts) != 0 {
+		t.Fatalf("cursor advanced after summarizer failure: %+v", repo.upserts)
+	}
+	if len(report.Items) != 0 {
+		t.Fatalf("failed summary produced %d items, want 0", len(report.Items))
+	}
+	if report.Run.Status != domain.RunStatusPartialError {
+		t.Fatalf("status = %q, want %q", report.Run.Status, domain.RunStatusPartialError)
+	}
+}
