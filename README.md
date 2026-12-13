@@ -35,23 +35,25 @@ Built with **Go (Golang)** using MTProto (`gotd/td`), **PostgreSQL** (`pgx/v5`),
 The application separates core domain models and port interfaces from external adapters (Telegram MTProto, LLM API, Telegram Bot Notifier, and PostgreSQL) and multi-tenant orchestration logic.
 
 ```text
-cmd/login/main.go  ➔ config.Load() ➔ tgclient.Login() ➔ sessions/<employee>.json
-
-cmd/reader/main.go ➔ config.Load() ➔ store.New() + RunMigrations() ➔ db.ListActiveEmployees()
-                                                                         └─ for each employee:
-                                                                              digest.Service.Run(ctx, emp.ID)
-                                                                                ├─ tgclient   (ListFolderChats, FetchNewMessages)
-                                                                                ├─ store      (GetChatState, UpsertChatState, RecordDigestRun)
-                                                                                └─ summarizer (SummarizeChat ➔ stage + summary)
-                                                                              notifier.SendReport(emp.TGChatID)
-                                                                         └─ notifier.SendManagerDigest(managers)
+cmd/bot/main.go      ➔ bot API /go commands ➔ internal/onboarding handleDigest
+cmd/reader/main.go   ➔ scheduled / manual CLI runs
+                         └─ config.Load() ➔ store.New() + RunMigrations() ➔ db.ListActiveEmployees()
+                              └─ for each employee:
+                                   digest.Service.RunFor(ctx, employeeID, viewerEmployeeID)
+                                     ├─ tgclient   (folder discovery + incremental history)
+                                     ├─ store      (viewer/source chat cursors + run telemetry)
+                                     └─ summarizer (Russian summary + stage classification)
+                                   notifier.SendReport(emp.TGChatID)
+                              └─ notifier.SendManagerDigest(managers)
 ```
 
 | Component | Responsibility |
 |---|---|
 | `cmd/reader/` | CLI runner iterating over all active employees, generating per-employee digests, and dispatching personal & manager reports |
+| `cmd/bot/` | Telegram bot entrypoint for employee onboarding, `/go`, `/help`, `/invite`, and role-based reports |
 | `internal/reader/` | Shared per-employee digest runner used by both the CLI and the Telegram bot |
-| `cmd/login/` | Interactive CLI onboarding utility to authenticate an employee's Telegram account via MTProto and persist their session file |
+| `cmd/login/` | Optional interactive CLI utility for authenticating and creating an MTProto session outside the bot onboarding flow |
+| `internal/onboarding/` | Automated employee registration, invite validation, Telegram login-code/password collection, and `/go` routing |
 | `internal/config/` | Loads `.env` / environment variables and builds the PostgreSQL connection string |
 | `internal/domain/` | Core entities (`Employee`, `Role`, `FolderChat`, `Message`, `ChatState`, `Stage`, `DigestRun`, `DigestReport`) and port interfaces |
 | `internal/tgclient/` | MTProto adapter (`gotd/td`) handling interactive login, resolving target folders, caching peer `access_hash` values, and reading messages chronologically |
@@ -68,6 +70,8 @@ tg-client-digest/
 ├── cmd/
 │   ├── login/
 │   │   └── main.go
+│   ├── bot/
+│   │   └── main.go
 │   └── reader/
 │       └── main.go
 ├── internal/
@@ -81,6 +85,9 @@ tg-client-digest/
 │   │   └── employee.go
 │   ├── notifier/
 │   │   └── telegram_bot.go
+│   ├── onboarding/
+│   │   ├── messages.go
+│   │   └── service.go
 │   ├── store/
 │   │   ├── migrator.go
 │   │   └── postgres.go
@@ -94,6 +101,10 @@ tg-client-digest/
 │   ├── 000001_init_schema.up.sql
 │   ├── 000002_add_employees.down.sql
 │   ├── 000002_add_employees.up.sql
+│   ├── 000003_add_invites.down.sql
+│   ├── 000003_add_invites.up.sql
+│   ├── 000004_add_digest_viewers.down.sql
+│   ├── 000004_add_digest_viewers.up.sql
 │   └── migrations.go
 ├── sessions/               # Git-ignored per-employee MTProto session files
 ├── .env.example
@@ -110,12 +121,13 @@ tg-client-digest/
 
 ## <font color="#00ADD8">🗄️ Database Schema & Multi-Tenant Logic</font>
 
-PostgreSQL isolates progress and execution history per `employee_id` across four tables:
+PostgreSQL isolates progress and execution history per employee and report viewer across four principal tables:
 
 <table>
 <tr><td>👥</td><td><code>employees</code></td><td>Stores active staff and managers (<code>id</code>, <code>full_name</code>, <code>role</code> [<code>employee</code> | <code>manager</code>], <code>telegram_chat_id</code>, <code>folder_name</code>, <code>session_path</code>, <code>is_active</code>).</td></tr>
-<tr><td>💬</td><td><code>client_chats</code></td><td>Tracks each monitored peer per employee (<code>employee_id</code>, <code>peer_id</code>, <code>peer_type</code>, <code>title</code>, <code>last_msg_id</code>, <code>stage</code>, <code>last_summary</code>, <code>last_activity_at</code>, <code>updated_at</code>).</td></tr>
+<tr><td>💬</td><td><code>client_chats</code></td><td>Tracks each monitored peer per source employee and viewer (<code>viewer_employee_id</code>, <code>employee_id</code>, <code>peer_id</code>, <code>peer_type</code>, <code>title</code>, <code>last_msg_id</code>, <code>stage</code>, <code>last_summary</code>, <code>last_activity_at</code>, <code>updated_at</code>). This prevents a manager and employee <code>/go</code> run from consuming each other's new-message cursor.</td></tr>
 <tr><td>📊</td><td><code>digest_runs</code></td><td>Records summary metrics per employee run (<code>employee_id</code>, <code>folder_name</code>, <code>chats_checked</code>, <code>chats_with_new_msgs</code>, <code>status</code>, <code>error_message</code>, <code>created_at</code>).</td></tr>
+<tr><td>📨</td><td><code>employee_invites</code></td><td>Stores one-time, 24-hour employee onboarding invitations (<code>token</code>, <code>full_name</code>, <code>folder_name</code>, <code>created_by</code>, <code>expires_at</code>, <code>used_at</code>, <code>created_at</code>).</td></tr>
 <tr><td>🧾</td><td><code>schema_migrations</code></td><td>Tracks applied SQL migrations executed automatically on startup.</td></tr>
 </table>
 
@@ -123,7 +135,7 @@ PostgreSQL isolates progress and execution history per `employee_id` across four
 
 1. `ListActiveEmployees` loads all active accounts from `employees`.
 2. For each employee, `tgclient.New` loads their isolated session file (`session_path`) and `ListFolderChats` locates their configured folder (`folder_name`), caching `access_hash` values per client instance.
-3. `GetChatState` loads the existing `(employee_id, peer_id)` cursor (`last_msg_id`, defaulting to `0` on the first run).
+3. `GetChatState` loads the existing `(viewer_employee_id, employee_id, peer_id)` cursor (`last_msg_id`, defaulting to `0` on the first run).
 4. `FetchNewMessages` queries Telegram history with `MinID: afterMsgID` (capped by `InitialMessagePool` on initial scan) and orders messages chronologically (`oldest -> newest`).
 5. When new messages exist, `Summarizer` produces a brief summary and classifies the conversation stage (`new`, `waiting_client`, `waiting_us`, `in_negotiation`, `on_hold`, `closed`).
 6. `UpsertChatState` advances `last_msg_id` monotonically (`GREATEST(client_chats.last_msg_id, EXCLUDED.last_msg_id)`) and persists the stage and summary.
@@ -153,7 +165,7 @@ docker compose up -d
 **3. Configure Environment Variables**
 
 Copy `.env.example` to `.env` and configure:
-* Telegram API credentials (`TG_API_ID`, `TG_API_HASH`, fallback `TG_PHONE`, `TG_SESSION`, `TG_FOLDER_NAME`)
+* Telegram API credentials (`TG_API_ID`, `TG_API_HASH`, optional fallback `TG_PHONE`, `TG_SESSION_PATH`, `TG_FOLDER_NAME`)
 * Telegram Bot token (`TG_BOT_TOKEN`)
 * LLM API settings (`LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL`)
 * PostgreSQL connection settings (e.g., host `127.0.0.1`, port `5435`)
@@ -162,21 +174,51 @@ Copy `.env.example` to `.env` and configure:
 
 **4. Onboard a New Employee**
 
-1. Ask the employee to create the target folder (e.g., `Clients`) in Telegram and add client chats to it.
-2. Ask the employee to open your Telegram bot and send `/start` so you can retrieve their `telegram_chat_id`.
-3. Generate an isolated MTProto session file for their account:
-   ```bash
-   go run ./cmd/login -phone="+77001234567" -session="sessions/emp_2.json"
-   ```
-4. Register the employee in PostgreSQL:
-   ```sql
-   INSERT INTO employees (full_name, role, telegram_chat_id, folder_name, session_path, is_active)
-   VALUES ('Employee Name', 'employee', 123456789, 'Clients', 'sessions/emp_2.json', TRUE);
-   ```
+The employee registration workflow is automated through the Telegram bot. A manager does not need to insert an employee record or session path manually.
+
+1. The manager sends `/invite Имя Фамилия | Clients` to the bot. The folder suffix is optional and defaults to `Clients`.
+2. The bot creates a one-time, 24-hour invitation link and sends it back to the manager.
+3. The employee opens the link. The bot verifies that it is still valid and asks for `/confirm` consent.
+4. The employee shares their own phone number with the bot.
+5. The bot starts an interactive MTProto login for that Telegram account:
+   - sends the Telegram login code to the employee;
+   - asks for the 5–6 digit code using `1-2-3-4-5` formatting;
+   - asks for the two-step verification password only if the account requires it.
+6. After successful login, the bot creates `sessions/emp_<employee_id>.json`, stores the employee as active with role `employee`, and notifies the manager.
+
+The optional `cmd/login` utility remains available for manual session creation or recovery. It is no longer required for normal onboarding.
 
 **5. Request a Digest from the Bot**
 
+Start the Telegram bot after PostgreSQL and migrations are ready:
+
+```bash
+go run ./cmd/bot
+```
+
 Registered employees can send `/go` to generate and receive a report for their own Telegram chats. Managers can send `/go` to run the reader across all active employees and receive the consolidated report. `/help` lists the commands available to the current role. Access is determined from the active employee role in the database.
+
+Concurrent `/go` runs for the same employee are blocked until the active run finishes.
+
+### 🕘 Scheduled Manager Digest
+
+The bot process also sends a consolidated report to every active manager at **09:00 Asia/Almaty**.
+
+The initial setting is:
+
+```go
+// WeekdaysOnly = false: run every day, including Saturday and Sunday.
+const WeekdaysOnly = false
+```
+
+After the live test on **2026-12-13**, switch to weekday-only scheduling:
+
+```go
+// Run Monday through Friday only.
+const WeekdaysOnly = true
+```
+
+The scheduler is implemented inside `cmd/bot`; keep the bot systemd service running for scheduled reports. Restart the bot after changing `WeekdaysOnly`.
 
 The CLI remains available for scheduled or manual runs:
 
@@ -194,6 +236,7 @@ Optional CLI flags:
 ```bash
 go build ./...
 go vet ./...
+go test ./...
 ```
 
 ---
@@ -204,10 +247,16 @@ go vet ./...
 - [x] PostgreSQL schema migrations, `pgxpool` store, and `digest_runs` telemetry
 - [x] Folder chat listing, `access_hash` caching, and incremental message retrieval
 - [x] OpenAI-compatible `Summarizer` adapter with stage classification (`new`, `waiting_client`, `waiting_us`, `in_negotiation`, `on_hold`, `closed`)
-- [x] Multi-tenant employee isolation (`employees` table, per-employee sessions, `cmd/login` CLI onboarding)
+- [x] Multi-tenant employee isolation (`employees` table, per-employee sessions)
+- [x] Automated Telegram-bot employee onboarding (`/invite`, consent, phone, MTProto code/password login, database registration)
 - [x] Telegram Bot API delivery for individual employee digests and consolidated manager reports
-- [ ] Single persistent MTProto connection per employee run (reusing one `client.Run` session across `ListFolderChats` and all `FetchNewMessages` calls)
-- [ ] Bot `/start` self-registration helper and automated scheduling (cron / systemd / Docker worker)
+- [x] Separate new-message cursors for employee and manager viewers
+- [x] Concurrent digest-run protection per employee
+- [x] Unit tests across digest, onboarding, notifier, summarizer, reader, Telegram adapters, config, domain, store, migrations, and reader CLI
+- [x] Single persistent MTProto connection per employee run (reusing `FetchFolderActivity` inside one `client.Run` session for all folder chats)
+- [x] Daily manager digest scheduler at 09:00 Asia/Almaty (initially every day, including weekends)
+- [ ] Switch the manager scheduler to Monday-Friday after the 2026-12-13 live test
+- [ ] Background recovery/re-login workflow for expired or revoked Telegram sessions
 
 <div align="center">
 
