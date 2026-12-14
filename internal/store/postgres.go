@@ -173,6 +173,48 @@ func (s *Store) ListActiveEmployees(ctx context.Context) ([]domain.Employee, err
 	return list, nil
 }
 
+// ListActiveNonManagers returns active employees whose role is employee.
+func (s *Store) ListActiveNonManagers(ctx context.Context) ([]domain.Employee, error) {
+	const q = `
+		SELECT id, full_name, role, telegram_chat_id, folder_name, session_path, is_active, created_at, updated_at
+		FROM employees
+		WHERE is_active = TRUE AND role = 'employee'
+		ORDER BY full_name ASC, id ASC
+	`
+
+	rows, err := s.pool.Query(ctx, q)
+	if err != nil {
+		return nil, fmt.Errorf("list active non-managers: %w", err)
+	}
+	defer rows.Close()
+
+	var list []domain.Employee
+	for rows.Next() {
+		var emp domain.Employee
+		var roleStr string
+		if err := rows.Scan(
+			&emp.ID,
+			&emp.FullName,
+			&roleStr,
+			&emp.TGChatID,
+			&emp.FolderName,
+			&emp.SessionPath,
+			&emp.IsActive,
+			&emp.CreatedAt,
+			&emp.UpdatedAt,
+		); err != nil {
+			return nil, fmt.Errorf("scan non-manager employee: %w", err)
+		}
+		emp.Role = domain.Role(roleStr)
+		list = append(list, emp)
+	}
+
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate non-manager employees: %w", err)
+	}
+	return list, nil
+}
+
 func (s *Store) GetActiveEmployeeByChatID(ctx context.Context, chatID int64) (*domain.Employee, error) {
 	const q = `
 		SELECT id, full_name, role, telegram_chat_id, folder_name, session_path, is_active, created_at, updated_at

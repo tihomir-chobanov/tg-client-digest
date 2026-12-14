@@ -1,6 +1,7 @@
 package onboarding
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/tihomir-chobanov/tg-client-digest/internal/domain"
@@ -70,6 +71,7 @@ func TestSplitCommand(t *testing.T) {
 		args  string
 	}{
 		{input: "/go", cmd: "/go", args: ""},
+		{input: "/employees", cmd: "/employees", args: ""},
 		{input: "/invite Иван Петров | Clients", cmd: "/invite", args: "Иван Петров | Clients"},
 	}
 	for _, tt := range tests {
@@ -77,6 +79,26 @@ func TestSplitCommand(t *testing.T) {
 		if cmd != tt.cmd || args != tt.args {
 			t.Fatalf("splitCommand(%q) = (%q, %q), want (%q, %q)", tt.input, cmd, args, tt.cmd, tt.args)
 		}
+	}
+}
+
+// TestFormatEmployeesList verifies the employee count and HTML-safe names.
+func TestFormatEmployeesList(t *testing.T) {
+	employees := []domain.Employee{
+		{ID: 1, FullName: "Иван Петров"},
+		{ID: 2, FullName: "<Мария>"},
+	}
+
+	got := formatEmployeesList(employees)
+	if !strings.Contains(got, "<b>2</b>") {
+		t.Fatalf("employee count missing from %q", got)
+	}
+	if !strings.Contains(got, "Иван Петров") || !strings.Contains(got, "&lt;Мария&gt;") {
+		t.Fatalf("employee names missing or unsafe in %q", got)
+	}
+
+	if got := formatEmployeesList(nil); got != "👥 <b>Активные сотрудники:</b> <b>0</b>\nСписок пуст." {
+		t.Fatalf("empty employee list = %q", got)
 	}
 }
 

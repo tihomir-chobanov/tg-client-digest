@@ -37,6 +37,7 @@ type Store interface {
 	IsActiveManager(ctx context.Context, chatID int64) (bool, error)
 	GetActiveEmployeeByChatID(ctx context.Context, chatID int64) (*domain.Employee, error)
 	ListActiveEmployees(ctx context.Context) ([]domain.Employee, error)
+	ListActiveNonManagers(ctx context.Context) ([]domain.Employee, error)
 	CreateInvite(ctx context.Context, inv domain.Invite) error
 	GetValidInvite(ctx context.Context, token string) (*domain.Invite, error)
 	CompleteRegistration(ctx context.Context, token string, emp domain.Employee) (int64, error)
@@ -154,6 +155,8 @@ func (s *Service) handleMessage(ctx context.Context, m botapi.Message) {
 	switch cmd {
 	case "/invite":
 		s.handleInvite(ctx, chatID, args)
+	case "/employees":
+		s.handleEmployees(ctx, chatID)
 	case "/go":
 		s.handleDigest(ctx, chatID)
 	case "/help":
@@ -188,6 +191,27 @@ func (s *Service) handleHelp(ctx context.Context, chatID int64) {
 	default:
 		s.reply(chatID, msgDigestForbidden)
 	}
+}
+
+func (s *Service) handleEmployees(ctx context.Context, chatID int64) {
+	isManager, err := s.store.IsActiveManager(ctx, chatID)
+	if err != nil {
+		log.Printf("chat %d: manager check for employees: %v", chatID, err)
+		s.reply(chatID, msgFailed)
+		return
+	}
+	if !isManager {
+		s.reply(chatID, msgManagersOnly)
+		return
+	}
+
+	employees, err := s.store.ListActiveNonManagers(ctx)
+	if err != nil {
+		log.Printf("chat %d: list active non-managers: %v", chatID, err)
+		s.reply(chatID, msgFailed)
+		return
+	}
+	s.reply(chatID, formatEmployeesList(employees))
 }
 
 func (s *Service) handleDigest(ctx context.Context, chatID int64) {
@@ -633,6 +657,23 @@ func onlyDigits(s string) string {
 		if r >= '0' && r <= '9' {
 			b.WriteRune(r)
 		}
+	}
+	return b.String()
+}
+
+func formatEmployeesList(employees []domain.Employee) string {
+	if len(employees) == 0 {
+		return "👥 <b>Активные сотрудники:</b> <b>0</b>\nСписок пуст."
+	}
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "👥 <b>Активные сотрудники:</b> <b>%d</b>", len(employees))
+	for i, employee := range employees {
+		name := strings.TrimSpace(employee.FullName)
+		if name == "" {
+			name = fmt.Sprintf("Сотрудник #%d", employee.ID)
+		}
+		fmt.Fprintf(&b, "\n%d. %s", i+1, html.EscapeString(name))
 	}
 	return b.String()
 }
