@@ -78,6 +78,16 @@ func LoginWithCode(ctx context.Context, apiID int, apiHash, sessionPath, phone s
 	if err != nil {
 		return 0, err
 	}
+	return validateLoginResult(ctx, userID)
+}
+
+func validateLoginResult(ctx context.Context, userID int64) (int64, error) {
+	if userID <= 0 {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return 0, ctxErr
+		}
+		return 0, errors.New("login did not complete")
+	}
 	return userID, nil
 }
 

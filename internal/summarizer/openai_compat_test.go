@@ -1,10 +1,30 @@
 package summarizer
 
 import (
+	"encoding/json"
 	"testing"
 
 	"github.com/tihomir-chobanov/tg-client-digest/internal/domain"
 )
+
+func TestOpenAICompatRequestUsesMaxTokens(t *testing.T) {
+	client := NewOpenAICompat("https://example.com", "key", "model", 240, 500)
+	payload, err := json.Marshal(chatCompletionRequest{
+		Model:     client.model,
+		MaxTokens: client.maxTokens,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var decoded map[string]any
+	if err := json.Unmarshal(payload, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if decoded["max_tokens"] != float64(240) {
+		t.Fatalf("max_tokens = %v, want 240", decoded["max_tokens"])
+	}
+}
 
 // TestNormalizeStage verifies that recognized stages are preserved and unknown
 // stages fall back safely to the previous stage or the new-dialog stage.

@@ -35,7 +35,7 @@ func (s *Store) Close() {
 
 func (s *Store) GetChatState(ctx context.Context, viewerEmployeeID, employeeID, peerID int64) (*domain.ChatState, error) {
 	const q = `
-		SELECT viewer_employee_id, employee_id, peer_id, peer_type, title, last_msg_id, stage, last_summary, last_activity_at
+		SELECT viewer_employee_id, employee_id, peer_id, peer_type, title, last_msg_id, stage, last_summary, last_activity_at, waiting_since_at
 		FROM client_chats
 		WHERE viewer_employee_id = $1 AND employee_id = $2 AND peer_id = $3
 	`
@@ -43,6 +43,7 @@ func (s *Store) GetChatState(ctx context.Context, viewerEmployeeID, employeeID, 
 	var state domain.ChatState
 	var stageStr string
 	var lastActivity *time.Time
+	var waitingSince *time.Time
 
 	err := s.pool.QueryRow(ctx, q, viewerEmployeeID, employeeID, peerID).Scan(
 		&state.ViewerEmployeeID,
@@ -54,6 +55,7 @@ func (s *Store) GetChatState(ctx context.Context, viewerEmployeeID, employeeID, 
 		&stageStr,
 		&state.LastSummary,
 		&lastActivity,
+		&waitingSince,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
@@ -64,15 +66,16 @@ func (s *Store) GetChatState(ctx context.Context, viewerEmployeeID, employeeID, 
 
 	state.Stage = domain.Stage(stageStr)
 	state.LastActivityAt = lastActivity
+	state.WaitingUsSince = waitingSince
 	return &state, nil
 }
 
 func (s *Store) UpsertChatState(ctx context.Context, state domain.ChatState) error {
 	const q = `
 		INSERT INTO client_chats (
-			viewer_employee_id, employee_id, peer_id, peer_type, title, last_msg_id, stage, last_summary, last_activity_at, updated_at
+			viewer_employee_id, employee_id, peer_id, peer_type, title, last_msg_id, stage, last_summary, last_activity_at, waiting_since_at, updated_at
 		)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NOW())
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NOW())
 		ON CONFLICT (viewer_employee_id, employee_id, peer_id) DO UPDATE SET
 			peer_type = EXCLUDED.peer_type,
 			title = EXCLUDED.title,
@@ -86,6 +89,7 @@ func (s *Store) UpsertChatState(ctx context.Context, state domain.ChatState) err
 				ELSE client_chats.last_summary
 			END,
 			last_activity_at = COALESCE(EXCLUDED.last_activity_at, client_chats.last_activity_at),
+			waiting_since_at = EXCLUDED.waiting_since_at,
 			updated_at = NOW()
 	`
 
@@ -101,6 +105,7 @@ func (s *Store) UpsertChatState(ctx context.Context, state domain.ChatState) err
 		string(state.Stage),
 		state.LastSummary,
 		state.LastActivityAt,
+		state.WaitingUsSince,
 	)
 	if err != nil {
 		return fmt.Errorf("upsert chat state (employee=%d, peer=%d): %w", state.EmployeeID, state.PeerID, err)
@@ -130,6 +135,51 @@ func (s *Store) RecordDigestRun(ctx context.Context, run domain.DigestRun) error
 		return fmt.Errorf("record digest run: %w", err)
 	}
 	return nil
+}
+
+func (s *Store) ListWaitingUsChats(ctx context.Context, since time.Time) ([]domain.WaitingUsChat, error) {
+	const q = `
+		SELECT DISTINCT ON (c.employee_id, c.peer_id)
+			e.full_name,
+			c.title,
+			COALESCE(c.waiting_since_at, c.last_activity_at),
+			c.last_summary
+		FROM client_chats c
+		JOIN employees e ON e.id = c.employee_id
+		WHERE c.stage = 'waiting_us'
+			AND e.is_active = TRUE
+			AND COALESCE(c.waiting_since_at, c.last_activity_at) >= $1
+		ORDER BY c.employee_id, c.peer_id, c.updated_at DESC
+	`
+
+	rows, err := s.pool.Query(ctx, q, since)
+	if err != nil {
+		return nil, fmt.Errorf("list waiting-us chats: %w", err)
+	}
+	defer rows.Close()
+
+	var chats []domain.WaitingUsChat
+	for rows.Next() {
+		var chat domain.WaitingUsChat
+		var waitingSince *time.Time
+		if err := rows.Scan(
+			&chat.EmployeeName,
+			&chat.ChatTitle,
+			&waitingSince,
+			&chat.LastSummary,
+		); err != nil {
+			return nil, fmt.Errorf("scan waiting-us chat: %w", err)
+		}
+		if waitingSince == nil {
+			continue
+		}
+		chat.WaitingSince = *waitingSince
+		chats = append(chats, chat)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate waiting-us chats: %w", err)
+	}
+	return chats, nil
 }
 
 func (s *Store) ListActiveEmployees(ctx context.Context) ([]domain.Employee, error) {

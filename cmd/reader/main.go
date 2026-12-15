@@ -72,7 +72,13 @@ func main() {
 
 	var sum domain.Summarizer
 	if cfg.LLMAPIKey != "" {
-		sum = summarizer.NewOpenAICompat(cfg.LLMBaseURL, cfg.LLMAPIKey, cfg.LLMModel)
+		sum = summarizer.NewOpenAICompat(
+			cfg.LLMBaseURL,
+			cfg.LLMAPIKey,
+			cfg.LLMModel,
+			cfg.LLMMaxTokens,
+			cfg.LLMRetryDelayMs,
+		)
 	}
 
 	var botNotifier *notifier.TelegramBot

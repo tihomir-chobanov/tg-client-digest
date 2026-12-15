@@ -53,7 +53,15 @@ type ChatState struct {
 	Stage            Stage
 	LastSummary      string
 	LastActivityAt   *time.Time
+	WaitingUsSince   *time.Time
 	UpdatedAt        time.Time
+}
+
+type WaitingUsChat struct {
+	EmployeeName string
+	ChatTitle    string
+	WaitingSince time.Time
+	LastSummary  string
 }
 
 type ChatSummaryResult struct {

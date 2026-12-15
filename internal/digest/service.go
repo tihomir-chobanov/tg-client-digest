@@ -12,6 +12,7 @@ type Options struct {
 	FolderName         string
 	InitialMessagePool int
 	StepDelay          time.Duration
+	SummarizeDelay     time.Duration
 }
 
 type fetchedChatBatch struct {
@@ -41,6 +42,9 @@ func NewService(
 	}
 	if opts.StepDelay <= 0 {
 		opts.StepDelay = 150 * time.Millisecond
+	}
+	if opts.SummarizeDelay <= 0 {
+		opts.SummarizeDelay = time.Second
 	}
 
 	return &Service{
@@ -96,7 +100,7 @@ func (s *Service) RunFor(ctx context.Context, employeeID, viewerEmployeeID int64
 			report.Run.Status = domain.RunStatusFailed
 			report.Run.ErrorMessage = err.Error()
 			_ = s.repo.RecordDigestRun(ctx, report.Run)
-			return nil, fmt.Errorf("fetch folder activity %q: %w", s.opts.FolderName, err)
+			return report, fmt.Errorf("fetch folder activity %q: %w", s.opts.FolderName, err)
 		}
 
 		report.Run.ChatsChecked = len(rawBatches)
@@ -164,7 +168,7 @@ func (s *Service) RunFor(ctx context.Context, employeeID, viewerEmployeeID int64
 		}
 	}
 
-	for _, b := range batches {
+	for i, b := range batches {
 		if ctx.Err() != nil {
 			report.Run.Status = domain.RunStatusPartialError
 			report.Run.ErrorMessage = ctx.Err().Error()
@@ -172,6 +176,14 @@ func (s *Service) RunFor(ctx context.Context, employeeID, viewerEmployeeID int64
 			return report, ctx.Err()
 		}
 
+		if i > 0 && len(b.msgs) > 0 && s.summarizer != nil {
+			if err := sleepCtx(ctx, s.opts.SummarizeDelay); err != nil {
+				report.Run.Status = domain.RunStatusPartialError
+				report.Run.ErrorMessage = err.Error()
+				_ = s.repo.RecordDigestRun(ctx, report.Run)
+				return report, err
+			}
+		}
 		s.applyChatBatch(ctx, employeeID, viewerEmployeeID, report, b)
 	}
 
@@ -192,8 +204,11 @@ func (s *Service) applyChatBatch(
 	afterMsgID := 0
 	maxMsgID := 0
 	var lastActive *time.Time
+	var latestIncoming *time.Time
+	var latestMessage *domain.Message
 	stage := domain.StageNew
 	summary := ""
+	waitingUsSince := (*time.Time)(nil)
 
 	if b.prevState != nil {
 		afterMsgID = b.prevState.LastMsgID
@@ -203,6 +218,7 @@ func (s *Service) applyChatBatch(
 			stage = b.prevState.Stage
 		}
 		summary = b.prevState.LastSummary
+		waitingUsSince = b.prevState.WaitingUsSince
 	}
 
 	for _, m := range b.msgs {
@@ -211,6 +227,11 @@ func (s *Service) applyChatBatch(
 		}
 		ts := m.Timestamp
 		lastActive = &ts
+		messageCopy := m
+		latestMessage = &messageCopy
+		if !m.Outgoing {
+			latestIncoming = &ts
+		}
 	}
 	if maxMsgID < afterMsgID {
 		maxMsgID = afterMsgID
@@ -231,6 +252,20 @@ func (s *Service) applyChatBatch(
 		if res.Summary != "" {
 			summary = res.Summary
 		}
+		if latestMessage != nil && latestMessage.Outgoing {
+			waitingUsSince = nil
+			if res.Stage == domain.StageWaitingUs {
+				stage = domain.StageWaitingClient
+			}
+		} else if res.Stage == domain.StageWaitingUs {
+			if latestIncoming != nil {
+				waitingUsSince = latestIncoming
+			} else if waitingUsSince == nil {
+				waitingUsSince = lastActive
+			}
+		} else {
+			waitingUsSince = nil
+		}
 	}
 
 	nextState := domain.ChatState{
@@ -243,6 +278,7 @@ func (s *Service) applyChatBatch(
 		Stage:            stage,
 		LastSummary:      summary,
 		LastActivityAt:   lastActive,
+		WaitingUsSince:   waitingUsSince,
 	}
 
 	if err := s.repo.UpsertChatState(ctx, nextState); err != nil {

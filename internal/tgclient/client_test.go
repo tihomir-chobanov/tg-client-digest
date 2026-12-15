@@ -1,11 +1,29 @@
 package tgclient
 
 import (
+	"context"
+	"errors"
 	"testing"
 
 	"github.com/gotd/td/tg"
 	"github.com/tihomir-chobanov/tg-client-digest/internal/domain"
 )
+
+func TestValidateLoginResult(t *testing.T) {
+	if got, err := validateLoginResult(context.Background(), 9123608007); err != nil || got != 9123608007 {
+		t.Fatalf("validateLoginResult(valid) = (%d, %v)", got, err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := validateLoginResult(ctx, 0); !errors.Is(err, context.Canceled) {
+		t.Fatalf("validateLoginResult(canceled) error = %v, want context.Canceled", err)
+	}
+
+	if _, err := validateLoginResult(context.Background(), 0); err == nil {
+		t.Fatal("validateLoginResult(0) unexpectedly succeeded")
+	}
+}
 
 // TestNormalizeFolderName verifies folder names are trimmed, case-insensitive,
 // and tolerant of Cyrillic-to-Latin homograph variants.

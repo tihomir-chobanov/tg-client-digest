@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
@@ -17,14 +18,32 @@ type Client struct {
 	baseURL    string
 	apiKey     string
 	model      string
+	maxTokens  int
+	retryDelay time.Duration
 	httpClient *http.Client
 }
 
-func NewOpenAICompat(baseURL, apiKey, model string) *Client {
+func NewOpenAICompat(baseURL, apiKey, model string, settings ...int) *Client {
+	maxTokens := 300
+	retryDelay := 15 * time.Second
+	if len(settings) > 0 && settings[0] > 0 {
+		maxTokens = settings[0]
+	}
+	if len(settings) > 1 && settings[1] > 0 {
+		retryDelay = time.Duration(settings[1]) * time.Millisecond
+	}
+	if maxTokens <= 0 {
+		maxTokens = 300
+	}
+	if retryDelay <= 0 {
+		retryDelay = 15 * time.Second
+	}
 	return &Client{
-		baseURL: strings.TrimRight(strings.TrimSpace(baseURL), "/"),
-		apiKey:  strings.TrimSpace(apiKey),
-		model:   strings.TrimSpace(model),
+		baseURL:    strings.TrimRight(strings.TrimSpace(baseURL), "/"),
+		apiKey:     strings.TrimSpace(apiKey),
+		model:      strings.TrimSpace(model),
+		maxTokens:  maxTokens,
+		retryDelay: retryDelay,
 		httpClient: &http.Client{
 			Timeout: 30 * time.Second,
 		},
@@ -35,6 +54,7 @@ type chatCompletionRequest struct {
 	Model          string          `json:"model"`
 	Messages       []chatMessage   `json:"messages"`
 	Temperature    float64         `json:"temperature"`
+	MaxTokens      int             `json:"max_tokens,omitempty"`
 	ResponseFormat *responseFormat `json:"response_format,omitempty"`
 }
 
@@ -63,7 +83,7 @@ const systemPrompt = `Ты — аналитик клиентских переп�
 
 Правила:
 1. Язык поля "summary": строго русский.
-2. Поле "summary": краткое, конкретное резюме (2–4 предложения) — о чем договорились, какие вопросы открыты и какой следующий шаг.
+2. Поле "summary": краткое, конкретное резюме (1–2 коротких предложения) — о чем договорились, какие вопросы открыты и какой следующий шаг.
 3. Строго различай направление сообщений:
    - "[Входящее / клиент]" — сообщение написал клиент (входящее для нас).
    - "[Исходящее / мы]" — сообщение отправили мы (исходящее от нашей стороны).
@@ -108,6 +128,7 @@ func (c *Client) SummarizeChat(
 			{Role: "user", Content: userPrompt},
 		},
 		Temperature: 0.2,
+		MaxTokens:   c.maxTokens,
 		ResponseFormat: &responseFormat{
 			Type: "json_object",
 		},
@@ -118,10 +139,20 @@ func (c *Client) SummarizeChat(
 		return domain.ChatSummaryResult{}, fmt.Errorf("marshal llm request: %w", err)
 	}
 
+	slog.InfoContext(ctx, "LLM summarization started",
+		"chat_id", chat.PeerID,
+		"chat_title", chat.Title,
+		"messages", len(messages),
+		"max_tokens", c.maxTokens,
+	)
 	rawBody, err := c.postWithRetry(ctx, payload)
 	if err != nil {
 		return domain.ChatSummaryResult{}, err
 	}
+	slog.InfoContext(ctx, "LLM summarization finished",
+		"chat_id", chat.PeerID,
+		"chat_title", chat.Title,
+	)
 
 	var apiResp chatCompletionResponse
 	if err := json.Unmarshal(rawBody, &apiResp); err != nil {
@@ -213,7 +244,10 @@ func (c *Client) postWithRetry(ctx context.Context, payload []byte) ([]byte, err
 	var lastErr error
 	for attempt := 0; attempt < maxLLMAttempts; attempt++ {
 		if attempt > 0 {
-			delay := time.Duration(attempt) * 3 * time.Second // 3s, then 6s
+			delay := c.retryDelay * time.Duration(attempt)
+			if attempt == 1 {
+				delay = c.retryDelay
+			}
 			select {
 			case <-ctx.Done():
 				return nil, ctx.Err()
@@ -237,6 +271,11 @@ func (c *Client) postWithRetry(ctx context.Context, payload []byte) ([]byte, err
 		if !isRetryableStatus(status) {
 			return nil, lastErr
 		}
+		slog.WarnContext(ctx, "LLM request retryable failure",
+			"status", status,
+			"attempt", attempt+1,
+			"max_attempts", maxLLMAttempts,
+		)
 	}
 	return nil, lastErr
 }

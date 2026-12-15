@@ -3,6 +3,7 @@ package tgclient
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"strings"
 	"sync"
 	"time"
@@ -11,8 +12,11 @@ import (
 	"github.com/gotd/td/telegram"
 	"github.com/gotd/td/telegram/auth"
 	"github.com/gotd/td/tg"
+	"github.com/gotd/td/tgerr"
 	"github.com/tihomir-chobanov/tg-client-digest/internal/domain"
 )
+
+const maxFloodWaitRetries = 3
 
 type ChatPreview struct {
 	Title    string
@@ -75,6 +79,40 @@ func (c *Client) cachePeer(peerType domain.PeerType, id, accessHash int64) {
 		peerType:   peerType,
 		accessHash: accessHash,
 	}
+}
+
+func (c *Client) getHistoryWithFloodRetry(
+	ctx context.Context,
+	api *tg.Client,
+	req *tg.MessagesGetHistoryRequest,
+) (tg.MessagesMessagesClass, error) {
+	var lastErr error
+	for attempt := 0; attempt <= maxFloodWaitRetries; attempt++ {
+		result, err := api.MessagesGetHistory(ctx, req)
+		if err == nil {
+			return result, nil
+		}
+
+		lastErr = err
+		if wait, ok := tgerr.AsFloodWait(err); ok {
+			slog.InfoContext(
+				ctx,
+				"Telegram history request hit FLOOD_WAIT",
+				"requested_wait", wait,
+				"retry", attempt+1,
+				"max_retries", maxFloodWaitRetries,
+			)
+		}
+		waited, waitErr := tgerr.FloodWait(ctx, err)
+		if waited {
+			continue
+		}
+		if waitErr != nil {
+			return nil, waitErr
+		}
+		return nil, err
+	}
+	return nil, lastErr
 }
 
 func (c *Client) resolveInputPeer(chat domain.FolderChat) (tg.InputPeerClass, error) {
@@ -174,6 +212,32 @@ func (c *Client) FetchFolderActivity(
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
+			slog.InfoContext(
+				ctx,
+				"Telegram history chat started",
+				"folder_name", folderName,
+				"chat_index", i+1,
+				"chat_count", len(chats),
+				"peer_id", chat.PeerID,
+				"peer_type", chat.PeerType,
+				"title", chat.Title,
+			)
+			if chat.PeerType == domain.PeerTypeUser {
+				c.mu.RLock()
+				entry, ok := c.peers[chat.PeerID]
+				c.mu.RUnlock()
+				if !ok || entry.accessHash == 0 {
+					slog.WarnContext(
+						ctx,
+						"skipping unavailable Telegram chat",
+						"peer_id", chat.PeerID,
+						"peer_type", chat.PeerType,
+						"title", chat.Title,
+						"reason", "missing access_hash",
+					)
+					continue
+				}
+			}
 			if i > 0 && stepDelay > 0 {
 				select {
 				case <-ctx.Done():
@@ -195,6 +259,15 @@ func (c *Client) FetchFolderActivity(
 				return err
 			}
 
+			slog.InfoContext(
+				ctx,
+				"Telegram history chat finished",
+				"folder_name", folderName,
+				"chat_index", i+1,
+				"chat_count", len(chats),
+				"peer_id", chat.PeerID,
+				"messages", len(msgs),
+			)
 			results = append(results, domain.FolderChatMessages{
 				Chat:     chat,
 				Messages: msgs,
@@ -297,6 +370,23 @@ func (c *Client) listFolderChatsWithAPI(
 		chatsOut = append(chatsOut, fc)
 	}
 
+	for _, chat := range chatsOut {
+		slog.InfoContext(
+			ctx,
+			"Telegram folder chat",
+			"folder_name", folderName,
+			"peer_id", chat.PeerID,
+			"peer_type", chat.PeerType,
+			"title", chat.Title,
+		)
+	}
+	slog.InfoContext(
+		ctx,
+		"Telegram folder chat list resolved",
+		"folder_name", folderName,
+		"chat_count", len(chatsOut),
+	)
+
 	return chatsOut, nil
 }
 
@@ -307,6 +397,26 @@ func (c *Client) fetchNewMessagesWithAPI(
 	afterMsgID int,
 	initialLimit int,
 ) ([]domain.Message, error) {
+	if chat.PeerType == domain.PeerTypeUser {
+		c.mu.RLock()
+		entry, ok := c.peers[chat.PeerID]
+		c.mu.RUnlock()
+		if !ok || entry.accessHash == 0 {
+			users, err := api.UsersGetUsers(ctx, []tg.InputUserClass{
+				&tg.InputUser{UserID: chat.PeerID, AccessHash: 0},
+			})
+			if err != nil {
+				return nil, fmt.Errorf("resolve access_hash for user %d: %w", chat.PeerID, err)
+			}
+			for _, userClass := range users {
+				user, ok := userClass.(*tg.User)
+				if ok && user.ID == chat.PeerID && user.AccessHash != 0 {
+					c.cachePeer(domain.PeerTypeUser, user.ID, user.AccessHash)
+					break
+				}
+			}
+		}
+	}
 	inputPeer, err := c.resolveInputPeer(chat)
 	if err != nil {
 		return nil, fmt.Errorf("resolve input peer for %d: %w", chat.PeerID, err)
@@ -323,7 +433,7 @@ func (c *Client) fetchNewMessagesWithAPI(
 		Limit: limit,
 	}
 
-	res, err := api.MessagesGetHistory(ctx, req)
+	res, err := c.getHistoryWithFloodRetry(ctx, api, req)
 	if err != nil {
 		return nil, fmt.Errorf("get history for chat %d: %w", chat.PeerID, err)
 	}

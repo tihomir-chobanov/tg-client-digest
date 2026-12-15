@@ -15,6 +15,7 @@ type testBatchReader struct {
 	afterByKey   map[string]int
 	messages     []domain.Message
 	requestedIDs []int
+	err          error
 }
 
 func (r *testBatchReader) FetchFolderActivity(
@@ -24,6 +25,9 @@ func (r *testBatchReader) FetchFolderActivity(
 	stepDelay time.Duration,
 	afterMsgIDForChat func(context.Context, domain.FolderChat) (int, error),
 ) ([]domain.FolderChatMessages, error) {
+	if r.err != nil {
+		return nil, r.err
+	}
 	after, err := afterMsgIDForChat(ctx, r.chat)
 	if err != nil {
 		return nil, err
@@ -151,6 +155,71 @@ func TestRunForKeepsMessageCursorsSeparatePerViewer(t *testing.T) {
 	}
 	if len(repo.upserts) != 2 {
 		t.Fatalf("upsert count = %d, want 2", len(repo.upserts))
+	}
+}
+
+func TestBatchErrorReturnsPartialReport(t *testing.T) {
+	reader := &testBatchReader{
+		chat: domain.FolderChat{PeerID: 200, PeerType: domain.PeerTypeChat, Title: "Group"},
+		err:  errors.New("missing access_hash"),
+	}
+	repo := &testStateRepo{states: make(map[string]*domain.ChatState)}
+	service := NewService(reader, repo, nil, Options{FolderName: "Clients"})
+
+	report, err := service.Run(context.Background(), 10)
+	if err == nil {
+		t.Fatal("Run unexpectedly succeeded")
+	}
+	if report == nil {
+		t.Fatal("Run returned nil report on batch error")
+	}
+	if report.Run.Status != domain.RunStatusFailed {
+		t.Fatalf("Run status = %q, want failed", report.Run.Status)
+	}
+	if report.Run.ErrorMessage == "" {
+		t.Fatal("Run error message is empty")
+	}
+}
+
+func TestOutgoingLastMessageClearsWaitingUs(t *testing.T) {
+	chat := domain.FolderChat{PeerID: 300, PeerType: domain.PeerTypeUser, Title: "Client"}
+	repo := &testStateRepo{states: make(map[string]*domain.ChatState)}
+	waitingSince := time.Unix(1700000000, 0).UTC()
+	repo.states[stateKey(10, 10, chat.PeerID)] = &domain.ChatState{
+		ViewerEmployeeID: 10,
+		EmployeeID:       10,
+		PeerID:           chat.PeerID,
+		Stage:            domain.StageWaitingUs,
+		WaitingUsSince:   &waitingSince,
+	}
+	reader := &testBatchReader{
+		chat: chat,
+		messages: []domain.Message{{
+			ID:        51,
+			Outgoing:  true,
+			Text:      "Forwarded files",
+			Timestamp: time.Unix(1700000200, 0).UTC(),
+		}},
+	}
+	sum := &testSummarizer{result: domain.ChatSummaryResult{
+		Stage:   domain.StageWaitingUs,
+		Summary: "Forwarded documents",
+	}}
+	service := NewService(reader, repo, sum, Options{FolderName: "Clients"})
+
+	_, err := service.Run(context.Background(), 10)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(repo.upserts) != 1 {
+		t.Fatalf("upsert count = %d, want 1", len(repo.upserts))
+	}
+	state := repo.upserts[0]
+	if state.Stage != domain.StageWaitingClient {
+		t.Fatalf("stage = %q, want %q", state.Stage, domain.StageWaitingClient)
+	}
+	if state.WaitingUsSince != nil {
+		t.Fatalf("waiting_since = %v, want nil after outgoing message", state.WaitingUsSince)
 	}
 }
 

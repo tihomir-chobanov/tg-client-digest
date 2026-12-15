@@ -25,7 +25,8 @@ func RunEmployee(
 	service := digest.NewService(client, repo, summarizer, digest.Options{
 		FolderName:         folderName,
 		InitialMessagePool: 10,
-		StepDelay:          150 * time.Millisecond,
+		StepDelay:          1 * time.Second,
+		SummarizeDelay:     time.Duration(cfg.LLMRequestDelayMs) * time.Millisecond,
 	})
 
 	viewerEmployeeID := emp.ID

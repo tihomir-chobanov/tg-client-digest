@@ -25,9 +25,12 @@ type Config struct {
 	DBName    string
 	DBSSLMode string
 
-	LLMBaseURL string
-	LLMAPIKey  string
-	LLMModel   string
+	LLMBaseURL        string
+	LLMAPIKey         string
+	LLMModel          string
+	LLMMaxTokens      int
+	LLMRequestDelayMs int
+	LLMRetryDelayMs   int
 
 	TGBotToken string
 	TGChatID   int64
@@ -44,6 +47,21 @@ func (c *Config) DatabaseURL() string {
 	q.Set("sslmode", c.DBSSLMode)
 	u.RawQuery = q.Encode()
 	return u.String()
+}
+
+func positiveIntEnv(name string, fallback int) (int, error) {
+	raw := strings.TrimSpace(os.Getenv(name))
+	if raw == "" {
+		return fallback, nil
+	}
+	value, err := strconv.Atoi(raw)
+	if err != nil {
+		return 0, fmt.Errorf("invalid %s: %w", name, err)
+	}
+	if value <= 0 {
+		return 0, fmt.Errorf("invalid %s: must be greater than 0", name)
+	}
+	return value, nil
 }
 
 func Load() (*Config, error) {
@@ -117,6 +135,18 @@ func Load() (*Config, error) {
 	if llmModel == "" {
 		llmModel = "gemini-2.5-flash"
 	}
+	llmMaxTokens, err := positiveIntEnv("LLM_MAX_TOKENS", 300)
+	if err != nil {
+		return nil, err
+	}
+	llmRequestDelayMs, err := positiveIntEnv("LLM_REQUEST_DELAY_MS", 1000)
+	if err != nil {
+		return nil, err
+	}
+	llmRetryDelayMs, err := positiveIntEnv("LLM_RETRY_DELAY_MS", 15000)
+	if err != nil {
+		return nil, err
+	}
 
 	tgBotToken := strings.TrimSpace(os.Getenv("TG_BOT_TOKEN"))
 
@@ -130,21 +160,24 @@ func Load() (*Config, error) {
 	}
 
 	return &Config{
-		TGAPIID:      apiID,
-		TGAPIHash:    apiHash,
-		TGPhone:      phone,
-		TGFolderName: folder,
-		TGSession:    sessionPath,
-		DBHost:       dbHost,
-		DBPort:       dbPort,
-		DBUser:       dbUser,
-		DBPass:       dbPass,
-		DBName:       dbName,
-		DBSSLMode:    dbSSLMode,
-		LLMBaseURL:   llmBaseURL,
-		LLMAPIKey:    llmAPIKey,
-		LLMModel:     llmModel,
-		TGBotToken:   tgBotToken,
-		TGChatID:       tgChatID,
+		TGAPIID:           apiID,
+		TGAPIHash:         apiHash,
+		TGPhone:           phone,
+		TGFolderName:      folder,
+		TGSession:         sessionPath,
+		DBHost:            dbHost,
+		DBPort:            dbPort,
+		DBUser:            dbUser,
+		DBPass:            dbPass,
+		DBName:            dbName,
+		DBSSLMode:         dbSSLMode,
+		LLMBaseURL:        llmBaseURL,
+		LLMAPIKey:         llmAPIKey,
+		LLMModel:          llmModel,
+		LLMMaxTokens:      llmMaxTokens,
+		LLMRequestDelayMs: llmRequestDelayMs,
+		LLMRetryDelayMs:   llmRetryDelayMs,
+		TGBotToken:        tgBotToken,
+		TGChatID:          tgChatID,
 	}, nil
 }

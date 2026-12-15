@@ -54,7 +54,13 @@ func main() {
 	bot := botapi.New(cfg.TGBotToken)
 	var sum domain.Summarizer
 	if cfg.LLMAPIKey != "" {
-		sum = summarizer.NewOpenAICompat(cfg.LLMBaseURL, cfg.LLMAPIKey, cfg.LLMModel)
+		sum = summarizer.NewOpenAICompat(
+			cfg.LLMBaseURL,
+			cfg.LLMAPIKey,
+			cfg.LLMModel,
+			cfg.LLMMaxTokens,
+			cfg.LLMRetryDelayMs,
+		)
 	}
 	digestSender := notifier.NewTelegramBot(cfg.TGBotToken)
 	runDigest := func(ctx context.Context, employee domain.Employee, viewerEmployeeID int64) (*domain.DigestReport, error) {

@@ -3,7 +3,9 @@ package onboarding
 import (
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/tihomir-chobanov/tg-client-digest/internal/botapi"
 	"github.com/tihomir-chobanov/tg-client-digest/internal/domain"
 )
 
@@ -63,6 +65,22 @@ func TestReserveDigestRunsPreventsConcurrentRuns(t *testing.T) {
 	}
 }
 
+func TestTelegramFullName(t *testing.T) {
+	tests := []struct {
+		user *botapi.User
+		want string
+	}{
+		{user: &botapi.User{FirstName: "UniQ", LastName: "координация"}, want: "UniQ координация"},
+		{user: &botapi.User{Username: "uniqcoor"}, want: "uniqcoor"},
+		{user: nil, want: ""},
+	}
+	for _, tt := range tests {
+		if got := telegramFullName(tt.user); got != tt.want {
+			t.Fatalf("telegramFullName(%+v) = %q, want %q", tt.user, got, tt.want)
+		}
+	}
+}
+
 // TestSplitCommand verifies Telegram command parsing with and without arguments.
 func TestSplitCommand(t *testing.T) {
 	tests := []struct {
@@ -71,6 +89,7 @@ func TestSplitCommand(t *testing.T) {
 		args  string
 	}{
 		{input: "/go", cmd: "/go", args: ""},
+		{input: "/check", cmd: "/check", args: ""},
 		{input: "/employees", cmd: "/employees", args: ""},
 		{input: "/invite Иван Петров | Clients", cmd: "/invite", args: "Иван Петров | Clients"},
 	}
@@ -99,6 +118,24 @@ func TestFormatEmployeesList(t *testing.T) {
 
 	if got := formatEmployeesList(nil); got != "👥 <b>Активные сотрудники:</b> <b>0</b>\nСписок пуст." {
 		t.Fatalf("empty employee list = %q", got)
+	}
+}
+
+func TestFormatWaitingUsChats(t *testing.T) {
+	now := time.Date(2026, 12, 15, 14, 0, 0, 0, time.UTC)
+	chats := []domain.WaitingUsChat{{
+		EmployeeName: "UniQ",
+		ChatTitle:    "Виктория",
+		WaitingSince: time.Date(2026, 12, 15, 13, 0, 0, 0, time.UTC),
+	}}
+
+	got := formatWaitingUsChats(chats, now)
+	if !strings.Contains(got, "Виктория") || !strings.Contains(got, "UniQ") || !strings.Contains(got, "1 ч") {
+		t.Fatalf("formatWaitingUsChats() = %q", got)
+	}
+
+	if got := formatWaitingUsChats(nil, now); !strings.Contains(got, "нет чатов") {
+		t.Fatalf("empty waiting-us result = %q", got)
 	}
 }
 
