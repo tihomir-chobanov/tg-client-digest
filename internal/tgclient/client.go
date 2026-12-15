@@ -355,6 +355,23 @@ func (c *Client) listFolderChatsWithAPI(
 		}
 	}
 
+	// Latest message id per dialog, used to skip history requests for chats with nothing new.
+	topByKey := make(map[string]int, len(dialogsRes.Dialogs))
+	for _, d := range dialogsRes.Dialogs {
+		dialog, ok := d.(*tg.Dialog)
+		if !ok {
+			continue
+		}
+		switch p := dialog.Peer.(type) {
+		case *tg.PeerUser:
+			topByKey[fmt.Sprintf("%s:%d", domain.PeerTypeUser, p.UserID)] = dialog.TopMessage
+		case *tg.PeerChat:
+			topByKey[fmt.Sprintf("%s:%d", domain.PeerTypeChat, p.ChatID)] = dialog.TopMessage
+		case *tg.PeerChannel:
+			topByKey[fmt.Sprintf("%s:%d", domain.PeerTypeChannel, p.ChannelID)] = dialog.TopMessage
+		}
+	}
+
 	seen := make(map[string]struct{}, len(targetFilter.IncludePeers))
 	chatsOut := make([]domain.FolderChat, 0, len(targetFilter.IncludePeers))
 	for _, peer := range targetFilter.IncludePeers {
@@ -367,17 +384,20 @@ func (c *Client) listFolderChatsWithAPI(
 			continue
 		}
 		seen[key] = struct{}{}
+		fc.TopMessageID = topByKey[key]
 		chatsOut = append(chatsOut, fc)
 	}
 
+	// Per-chat lines are noisy (one per chat on every run), so keep them at debug level.
 	for _, chat := range chatsOut {
-		slog.InfoContext(
+		slog.DebugContext(
 			ctx,
 			"Telegram folder chat",
 			"folder_name", folderName,
 			"peer_id", chat.PeerID,
 			"peer_type", chat.PeerType,
 			"title", chat.Title,
+			"top_message_id", chat.TopMessageID,
 		)
 	}
 	slog.InfoContext(

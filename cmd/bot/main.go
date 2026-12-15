@@ -68,47 +68,53 @@ func main() {
 	}
 	svc := onboarding.New(bot, db, cfg.TGAPIID, cfg.TGAPIHash, sessionsDir, runDigest, digestSender)
 
-	almaty, err := time.LoadLocation("Asia/Almaty")
-	if err != nil {
-		log.Fatalf("load Almaty timezone: %v", err)
-	}
-	go func() {
-		err := scheduler.Run(ctx, almaty, scheduler.WeekdaysOnly, func(runCtx context.Context) error {
-			employees, err := db.ListActiveEmployees(runCtx)
-			if err != nil {
-				return err
-			}
-			managers, err := db.ListManagers(runCtx)
-			if err != nil {
-				return err
-			}
-			for _, manager := range managers {
-				reports := make([]domain.DigestReport, 0, len(employees))
-				for _, employee := range employees {
-					report, runErr := reader.RunEmployee(runCtx, cfg, db, sum, employee, manager.ID)
-					if runErr != nil {
-						log.Printf("scheduled employee %d (%s): digest run error: %v", employee.ID, employee.FullName, runErr)
-					}
-					if report != nil {
-						reports = append(reports, *report)
-					}
-				}
-				if manager.TGChatID == nil || *manager.TGChatID == 0 {
-					continue
-				}
-				sendCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-				sendErr := digestSender.SendManagerDigest(sendCtx, *manager.TGChatID, reports)
-				cancel()
-				if sendErr != nil {
-					log.Printf("scheduled manager %d (%s): send digest error: %v", manager.ID, manager.FullName, sendErr)
-				}
-			}
-			return nil
-		})
-		if err != nil && !errors.Is(err, context.Canceled) {
-			log.Printf("scheduled manager digest stopped: %v", err)
+	// Deprecated until explicitly enabled. Set SCHEDULER_ENABLED=true to restart the
+	// scheduled 09:00 manager digest logic without changing the /check command.
+	if strings.EqualFold(strings.TrimSpace(os.Getenv("SCHEDULER_ENABLED")), "true") {
+		almaty, err := time.LoadLocation("Asia/Almaty")
+		if err != nil {
+			log.Fatalf("load Almaty timezone: %v", err)
 		}
-	}()
+		go func() {
+			err := scheduler.Run(ctx, almaty, scheduler.WeekdaysOnly, func(runCtx context.Context) error {
+				employees, err := db.ListActiveEmployees(runCtx)
+				if err != nil {
+					return err
+				}
+				managers, err := db.ListManagers(runCtx)
+				if err != nil {
+					return err
+				}
+				for _, manager := range managers {
+					reports := make([]domain.DigestReport, 0, len(employees))
+					for _, employee := range employees {
+						report, runErr := reader.RunEmployee(runCtx, cfg, db, sum, employee, manager.ID)
+						if runErr != nil {
+							log.Printf("scheduled employee %d (%s): digest run error: %v", employee.ID, employee.FullName, runErr)
+						}
+						if report != nil {
+							reports = append(reports, *report)
+						}
+					}
+					if manager.TGChatID == nil || *manager.TGChatID == 0 {
+						continue
+					}
+					sendCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+					sendErr := digestSender.SendManagerDigest(sendCtx, *manager.TGChatID, reports)
+					cancel()
+					if sendErr != nil {
+						log.Printf("scheduled manager %d (%s): send digest error: %v", manager.ID, manager.FullName, sendErr)
+					}
+				}
+				return nil
+			})
+			if err != nil && !errors.Is(err, context.Canceled) {
+				log.Printf("scheduled manager digest stopped: %v", err)
+			}
+		}()
+	} else {
+		log.Printf("scheduled manager digest disabled")
+	}
 
 	if err := svc.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
 		log.Fatalf("onboarding bot stopped: %v", err)

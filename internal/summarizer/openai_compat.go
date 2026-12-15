@@ -5,13 +5,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/tihomir-chobanov/tg-client-digest/internal/domain"
 	"io"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
-
-	"github.com/tihomir-chobanov/tg-client-digest/internal/domain"
 )
 
 type Client struct {
@@ -239,71 +239,124 @@ func normalizeStage(stage domain.Stage, prev *domain.ChatState) domain.Stage {
 
 const maxLLMAttempts = 3
 
-// postWithRetry retries transient failures (network errors, 429 and 5xx) with a short backoff.
+
+// postWithRetry retries transient failures (network errors, per-minute 429 and 5xx)
+// with a short backoff, but stops immediately on daily quota limits (RPD/TPD).
 func (c *Client) postWithRetry(ctx context.Context, payload []byte) ([]byte, error) {
 	var lastErr error
 	for attempt := 0; attempt < maxLLMAttempts; attempt++ {
-		if attempt > 0 {
-			delay := c.retryDelay * time.Duration(attempt)
-			if attempt == 1 {
-				delay = c.retryDelay
-			}
-			select {
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			case <-time.After(delay):
-			}
-		}
-
-		raw, status, err := c.post(ctx, payload)
+		raw, status, retryAfter, err := c.post(ctx, payload)
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
 			lastErr = err
+			if attempt+1 < maxLLMAttempts {
+				select {
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				case <-time.After(c.retryDelay):
+				}
+			}
 			continue
 		}
 		if status >= 200 && status < 300 {
 			return raw, nil
 		}
 
-		lastErr = fmt.Errorf("llm api status %d: %s", status, truncate(strings.TrimSpace(string(raw)), 200))
+		errDetail := truncate(strings.TrimSpace(string(raw)), 300)
+		lastErr = fmt.Errorf("llm api status %d: %s", status, errDetail)
+
+		if status == http.StatusTooManyRequests && isDailyQuotaExhausted(string(raw)) {
+			slog.WarnContext(ctx, "LLM daily rate limit reached, skipping retries",
+				"status", status,
+				"detail", errDetail,
+			)
+		return nil, fmt.Errorf("%w: %v", domain.ErrLLMQuotaExceeded, lastErr)
+		}
+
 		if !isRetryableStatus(status) {
 			return nil, lastErr
 		}
+
 		slog.WarnContext(ctx, "LLM request retryable failure",
 			"status", status,
 			"attempt", attempt+1,
 			"max_attempts", maxLLMAttempts,
+			"retry_after", retryAfter,
+			"detail", errDetail,
 		)
+
+		if retryAfter > 0 && attempt+1 < maxLLMAttempts {
+			sleepFor := retryAfter
+			if sleepFor > 30*time.Second {
+				sleepFor = 30 * time.Second
+			}
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(sleepFor):
+			}
+		} else if attempt+1 < maxLLMAttempts {
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(c.retryDelay):
+			}
+		}
 	}
 	return nil, lastErr
 }
 
-func (c *Client) post(ctx context.Context, payload []byte) ([]byte, int, error) {
+func (c *Client) post(ctx context.Context, payload []byte) ([]byte, int, time.Duration, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/chat/completions", bytes.NewReader(payload))
 	if err != nil {
-		return nil, 0, fmt.Errorf("create llm http request: %w", err)
+		return nil, 0, 0, fmt.Errorf("create llm http request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+c.apiKey)
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, 0, fmt.Errorf("call llm api: %w", err)
+		return nil, 0, 0, fmt.Errorf("call llm api: %w", err)
 	}
 	defer resp.Body.Close()
 
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
-		return nil, 0, fmt.Errorf("read llm response: %w", err)
+		return nil, 0, 0, fmt.Errorf("read llm response: %w", err)
 	}
-	return raw, resp.StatusCode, nil
+	return raw, resp.StatusCode, parseRetryAfter(resp.Header.Get("Retry-After")), nil
+}
+
+func parseRetryAfter(val string) time.Duration {
+	val = strings.TrimSpace(val)
+	if val == "" {
+		return 0
+	}
+	if secs, err := strconv.ParseFloat(val, 64); err == nil && secs > 0 {
+		return time.Duration(secs * float64(time.Second))
+	}
+	if t, err := http.ParseTime(val); err == nil {
+		if d := time.Until(t); d > 0 {
+			return d
+		}
+	}
+	return 0
+}
+
+func isDailyQuotaExhausted(body string) bool {
+	lower := strings.ToLower(body)
+	return strings.Contains(lower, "requests per day") ||
+		strings.Contains(lower, "tokens per day") ||
+		strings.Contains(lower, "(rpd)") ||
+		strings.Contains(lower, "(tpd)") ||
+		strings.Contains(lower, "per day")
 }
 
 func isRetryableStatus(code int) bool {
 	switch code {
-	case 429, 500, 502, 503, 504:
+	case http.StatusTooManyRequests, http.StatusInternalServerError, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
 		return true
 	}
 	return false

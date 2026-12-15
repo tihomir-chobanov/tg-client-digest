@@ -2,7 +2,9 @@ package digest
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"sort"
 	"time"
 
 	"github.com/tihomir-chobanov/tg-client-digest/internal/domain"
@@ -13,6 +15,9 @@ type Options struct {
 	InitialMessagePool int
 	StepDelay          time.Duration
 	SummarizeDelay     time.Duration
+	// MaxSummariesPerRun caps LLM calls in one run (0 = unlimited).
+	// Chats beyond the cap keep their cursor and are handled by the next run.
+	MaxSummariesPerRun int
 }
 
 type fetchedChatBatch struct {
@@ -74,8 +79,63 @@ func (s *Service) RunFor(ctx context.Context, employeeID, viewerEmployeeID int64
 		},
 	}
 
-	var batches []fetchedChatBatch
+	batches, err := s.collectBatches(ctx, employeeID, viewerEmployeeID, report)
+	if err != nil {
+		return report, err
+	}
 
+	// Newest conversations first: if the run is cut short (quota or cap),
+	// the most recent activity is the part that got summarized.
+	sort.SliceStable(batches, func(i, j int) bool {
+		return lastMessageTime(batches[i]).After(lastMessageTime(batches[j]))
+	})
+
+	for i, b := range batches {
+		if ctx.Err() != nil {
+			s.failRun(ctx, report, domain.RunStatusPartialError, ctx.Err())
+			return report, ctx.Err()
+		}
+
+		if s.summarizer != nil {
+			if limit := s.opts.MaxSummariesPerRun; limit > 0 && i >= limit {
+				report.Run.Status = domain.RunStatusPartialError
+				report.Run.ErrorMessage = fmt.Sprintf(
+					"summary limit per run reached: %d chats left for the next run", len(batches)-i,
+				)
+				break
+			}
+			if i > 0 {
+				if err := sleepCtx(ctx, s.opts.SummarizeDelay); err != nil {
+					s.failRun(ctx, report, domain.RunStatusPartialError, err)
+					return report, err
+				}
+			}
+		}
+
+		err := s.applyChatBatch(ctx, employeeID, viewerEmployeeID, report, b)
+		if errors.Is(err, domain.ErrLLMQuotaExceeded) {
+			// No point in hammering the provider for the remaining chats.
+			report.Run.Status = domain.RunStatusPartialError
+			report.Run.ErrorMessage = fmt.Sprintf(
+				"LLM daily quota exhausted: %d chats left for the next run", len(batches)-i,
+			)
+			break
+		}
+	}
+
+	if err := s.recordRun(ctx, report.Run); err != nil {
+		return report, fmt.Errorf("record digest run: %w", err)
+	}
+
+	return report, nil
+}
+
+// collectBatches reads new messages for every chat in the folder.
+func (s *Service) collectBatches(
+	ctx context.Context,
+	employeeID, viewerEmployeeID int64,
+	report *domain.DigestReport,
+) ([]fetchedChatBatch, error) {
 	if batchReader, ok := s.reader.(domain.BatchChatReader); ok {
 		prevStatesByPeer := make(map[int64]*domain.ChatState)
 
@@ -97,110 +157,88 @@ func (s *Service) RunFor(ctx context.Context, employeeID, viewerEmployeeID int64
 			},
 		)
 		if err != nil {
-			report.Run.Status = domain.RunStatusFailed
-			report.Run.ErrorMessage = err.Error()
-			_ = s.repo.RecordDigestRun(ctx, report.Run)
-			return report, fmt.Errorf("fetch folder activity %q: %w", s.opts.FolderName, err)
+			s.failRun(ctx, report, domain.RunStatusFailed, err)
+			return nil, fmt.Errorf("fetch folder activity %q: %w", s.opts.FolderName, err)
 		}
 
 		report.Run.ChatsChecked = len(rawBatches)
-		batches = make([]fetchedChatBatch, 0, len(rawBatches))
+		batches := make([]fetchedChatBatch, 0, len(rawBatches))
 		for _, item := range rawBatches {
+			if len(item.Messages) == 0 {
+				continue
+			}
 			batches = append(batches, fetchedChatBatch{
 				chat:      item.Chat,
 				prevState: prevStatesByPeer[item.Chat.PeerID],
 				msgs:      item.Messages,
 			})
 		}
-	} else {
-		chats, err := s.reader.ListFolderChats(ctx, s.opts.FolderName)
-		if err != nil {
-			report.Run.Status = domain.RunStatusFailed
-			report.Run.ErrorMessage = err.Error()
-			_ = s.repo.RecordDigestRun(ctx, report.Run)
-			return nil, fmt.Errorf("list folder chats %q: %w", s.opts.FolderName, err)
-		}
-
-		report.Run.ChatsChecked = len(chats)
-		batches = make([]fetchedChatBatch, 0, len(chats))
-
-		for i, chat := range chats {
-			if ctx.Err() != nil {
-				report.Run.Status = domain.RunStatusPartialError
-				report.Run.ErrorMessage = ctx.Err().Error()
-				_ = s.repo.RecordDigestRun(ctx, report.Run)
-				return report, ctx.Err()
-			}
-
-			if i > 0 {
-				if err := sleepCtx(ctx, s.opts.StepDelay); err != nil {
-					report.Run.Status = domain.RunStatusPartialError
-					report.Run.ErrorMessage = err.Error()
-					_ = s.repo.RecordDigestRun(ctx, report.Run)
-					return report, err
-				}
-			}
-
-			prevState, err := s.repo.GetChatState(ctx, viewerEmployeeID, employeeID, chat.PeerID)
-			if err != nil {
-				report.Run.Status = domain.RunStatusPartialError
-				report.Run.ErrorMessage = fmt.Sprintf("chat %d (%s): %v", chat.PeerID, chat.Title, err)
-				continue
-			}
-
-			afterMsgID := 0
-			if prevState != nil {
-				afterMsgID = prevState.LastMsgID
-			}
-
-			msgs, err := s.reader.FetchNewMessages(ctx, chat, afterMsgID, s.opts.InitialMessagePool)
-			if err != nil {
-				report.Run.Status = domain.RunStatusPartialError
-				report.Run.ErrorMessage = fmt.Sprintf("fetch messages chat %d (%s): %v", chat.PeerID, chat.Title, err)
-				continue
-			}
-
-			batches = append(batches, fetchedChatBatch{
-				chat:      chat,
-				prevState: prevState,
-				msgs:      msgs,
-			})
-		}
+		return batches, nil
 	}
 
-	for i, b := range batches {
+	// Fallback for readers without batch support.
+	chats, err := s.reader.ListFolderChats(ctx, s.opts.FolderName)
+	if err != nil {
+		s.failRun(ctx, report, domain.RunStatusFailed, err)
+		return nil, fmt.Errorf("list folder chats %q: %w", s.opts.FolderName, err)
+	}
+
+	report.Run.ChatsChecked = len(chats)
+	batches := make([]fetchedChatBatch, 0, len(chats))
+
+	for i, chat := range chats {
 		if ctx.Err() != nil {
-			report.Run.Status = domain.RunStatusPartialError
-			report.Run.ErrorMessage = ctx.Err().Error()
-			_ = s.repo.RecordDigestRun(ctx, report.Run)
-			return report, ctx.Err()
+			s.failRun(ctx, report, domain.RunStatusPartialError, ctx.Err())
+			return nil, ctx.Err()
 		}
 
-		if i > 0 && len(b.msgs) > 0 && s.summarizer != nil {
-			if err := sleepCtx(ctx, s.opts.SummarizeDelay); err != nil {
-				report.Run.Status = domain.RunStatusPartialError
-				report.Run.ErrorMessage = err.Error()
-				_ = s.repo.RecordDigestRun(ctx, report.Run)
-				return report, err
+		if i > 0 {
+			if err := sleepCtx(ctx, s.opts.StepDelay); err != nil {
+				s.failRun(ctx, report, domain.RunStatusPartialError, err)
+				return nil, err
 			}
 		}
-		s.applyChatBatch(ctx, employeeID, viewerEmployeeID, report, b)
-	}
 
-	if err := s.repo.RecordDigestRun(ctx, report.Run); err != nil {
-		return report, fmt.Errorf("record digest run: %w", err)
-	}
+		prevState, err := s.repo.GetChatState(ctx, viewerEmployeeID, employeeID, chat.PeerID)
+		if err != nil {
+			report.Run.Status = domain.RunStatusPartialError
+			report.Run.ErrorMessage = fmt.Sprintf("chat %d (%s): %v", chat.PeerID, chat.Title, err)
+			continue
+		}
 
-	return report, nil
+		afterMsgID := 0
+		if prevState != nil {
+			afterMsgID = prevState.LastMsgID
+		}
+
+		msgs, err := s.reader.FetchNewMessages(ctx, chat, afterMsgID, s.opts.InitialMessagePool)
+		if err != nil {
+			report.Run.Status = domain.RunStatusPartialError
+			report.Run.ErrorMessage = fmt.Sprintf("fetch messages chat %d (%s): %v", chat.PeerID, chat.Title, err)
+			continue
+		}
+		if len(msgs) == 0 {
+			continue
+		}
+
+		batches = append(batches, fetchedChatBatch{
+			chat:      chat,
+			prevState: prevState,
+			msgs:      msgs,
+		})
+	}
+	return batches, nil
 }
 
+// applyChatBatch summarizes one chat and persists its state.
+// It returns an error only when the LLM step failed, so the caller can react to quota errors.
 func (s *Service) applyChatBatch(
 	ctx context.Context,
 	employeeID int64,
 	viewerEmployeeID int64,
 	report *domain.DigestReport,
 	b fetchedChatBatch,
-) {
+) error {
 	afterMsgID := 0
 	maxMsgID := 0
 	var lastActive *time.Time
@@ -226,10 +264,15 @@ func (s *Service) applyChatBatch(
 			maxMsgID = m.ID
 		}
 		ts := m.Timestamp
-		lastActive = &ts
+		// Keep the latest timestamp regardless of the order messages arrive in.
+		if lastActive == nil || ts.After(*lastActive) {
+			lastActive = &ts
+		}
 		messageCopy := m
-		latestMessage = &messageCopy
-		if !m.Outgoing {
+		if latestMessage == nil || m.Timestamp.After(latestMessage.Timestamp) || m.ID > latestMessage.ID {
+			latestMessage = &messageCopy
+		}
+		if !m.Outgoing && (latestIncoming == nil || ts.After(*latestIncoming)) {
 			latestIncoming = &ts
 		}
 	}
@@ -243,7 +286,7 @@ func (s *Service) applyChatBatch(
 			report.Run.Status = domain.RunStatusPartialError
 			report.Run.ErrorMessage = fmt.Sprintf("summarize chat %d (%s): %v", b.chat.PeerID, b.chat.Title, sumErr)
 			// Do not advance last_msg_id: these messages must be summarized on the next run.
-			return
+			return sumErr
 		}
 
 		if res.Stage != "" {
@@ -284,7 +327,7 @@ func (s *Service) applyChatBatch(
 	if err := s.repo.UpsertChatState(ctx, nextState); err != nil {
 		report.Run.Status = domain.RunStatusPartialError
 		report.Run.ErrorMessage = fmt.Sprintf("upsert state chat %d (%s): %v", b.chat.PeerID, b.chat.Title, err)
-		return
+		return nil
 	}
 
 	if len(b.msgs) > 0 {
@@ -298,6 +341,32 @@ func (s *Service) applyChatBatch(
 			LastActive: lastActive,
 		})
 	}
+	return nil
+}
+
+// failRun marks the run as failed/partial and persists it.
+func (s *Service) failRun(ctx context.Context, report *domain.DigestReport, status domain.RunStatus, cause error) {
+	report.Run.Status = status
+	report.Run.ErrorMessage = cause.Error()
+	_ = s.recordRun(ctx, report.Run)
+}
+
+// recordRun persists the run even when ctx is already cancelled,
+// because a cancelled run is exactly the one worth recording.
+func (s *Service) recordRun(ctx context.Context, run domain.DigestRun) error {
+	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	return s.repo.RecordDigestRun(saveCtx, run)
+}
+
+func lastMessageTime(b fetchedChatBatch) time.Time {
+	var latest time.Time
+	for _, m := range b.msgs {
+		if m.Timestamp.After(latest) {
+			latest = m.Timestamp
+		}
+	}
+	return latest
 }
 
 func sleepCtx(ctx context.Context, d time.Duration) error {

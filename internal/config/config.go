@@ -135,7 +135,7 @@ func Load() (*Config, error) {
 	if llmModel == "" {
 		llmModel = "gemini-2.5-flash"
 	}
-	llmMaxTokens, err := positiveIntEnv("LLM_MAX_TOKENS", 300)
+	llmMaxTokens, err := positiveIntEnv("LLM_MAX_TOKENS", 400)
 	if err != nil {
 		return nil, err
 	}

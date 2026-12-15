@@ -28,6 +28,7 @@ type FolderChat struct {
 	PeerID   int64
 	PeerType PeerType
 	Title    string
+	TopMessageID int 
 }
 
 type FolderChatMessages struct {

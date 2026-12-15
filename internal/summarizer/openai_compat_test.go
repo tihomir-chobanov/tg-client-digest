@@ -3,6 +3,7 @@ package summarizer
 import (
 	"encoding/json"
 	"testing"
+	"time"
 
 	"github.com/tihomir-chobanov/tg-client-digest/internal/domain"
 )
@@ -23,6 +24,15 @@ func TestOpenAICompatRequestUsesMaxTokens(t *testing.T) {
 	}
 	if decoded["max_tokens"] != float64(240) {
 		t.Fatalf("max_tokens = %v, want 240", decoded["max_tokens"])
+	}
+}
+
+func TestParseRetryAfter(t *testing.T) {
+	if got := parseRetryAfter("5"); got != 5*time.Second {
+		t.Fatalf("parseRetryAfter(5) = %v, want 5s", got)
+	}
+	if got := parseRetryAfter(""); got != 0 {
+		t.Fatalf("parseRetryAfter(empty) = %v, want 0", got)
 	}
 }
 

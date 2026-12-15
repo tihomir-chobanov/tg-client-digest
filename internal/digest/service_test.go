@@ -158,6 +158,28 @@ func TestRunForKeepsMessageCursorsSeparatePerViewer(t *testing.T) {
 	}
 }
 
+func TestEmptyBatchSkipsSummarizer(t *testing.T) {
+	chat := domain.FolderChat{PeerID: 199, PeerType: domain.PeerTypeChat, Title: "Group"}
+	repo := &testStateRepo{states: make(map[string]*domain.ChatState)}
+	reader := &testBatchReader{chat: chat, messages: nil}
+	sum := &testSummarizer{}
+	service := NewService(reader, repo, sum, Options{FolderName: "Clients"})
+
+	report, err := service.Run(context.Background(), 10)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if sum.calls != 0 {
+		t.Fatalf("summarizer calls = %d, want 0", sum.calls)
+	}
+	if len(repo.upserts) != 0 {
+		t.Fatalf("empty batch created %d upserts, want 0", len(repo.upserts))
+	}
+	if report.Run.ChatsChecked != 1 {
+		t.Fatalf("ChatsChecked = %d, want 1", report.Run.ChatsChecked)
+	}
+}
+
 func TestBatchErrorReturnsPartialReport(t *testing.T) {
 	reader := &testBatchReader{
 		chat: domain.FolderChat{PeerID: 200, PeerType: domain.PeerTypeChat, Title: "Group"},
