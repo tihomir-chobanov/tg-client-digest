@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"sync"
 	"time"
 
 	"github.com/tihomir-chobanov/tg-client-digest/internal/domain"
@@ -13,8 +14,12 @@ import (
 type Options struct {
 	FolderName         string
 	InitialMessagePool int
-	StepDelay          time.Duration
-	SummarizeDelay     time.Duration
+	// StepDelay is the pause between Telegram history requests (0 = none).
+	StepDelay time.Duration
+	// SummarizeDelay is the pause each LLM worker takes between two of its own requests (0 = none).
+	SummarizeDelay time.Duration
+	// SummarizeConcurrency is the number of LLM requests in flight at once (default 1).
+	SummarizeConcurrency int
 	// MaxSummariesPerRun caps LLM calls in one run (0 = unlimited).
 	// Chats beyond the cap keep their cursor and are handled by the next run.
 	MaxSummariesPerRun int
@@ -45,11 +50,8 @@ func NewService(
 	if opts.InitialMessagePool <= 0 {
 		opts.InitialMessagePool = 20
 	}
-	if opts.StepDelay <= 0 {
-		opts.StepDelay = 150 * time.Millisecond
-	}
-	if opts.SummarizeDelay <= 0 {
-		opts.SummarizeDelay = time.Second
+	if opts.SummarizeConcurrency <= 0 {
+		opts.SummarizeConcurrency = 1
 	}
 
 	return &Service{
@@ -67,7 +69,7 @@ func (s *Service) Run(ctx context.Context, employeeID int64) (*domain.DigestRepo
 
 // RunFor executes a digest for one employee account as viewed by viewerEmployeeID.
 // Read cursors are isolated per viewer so an employee and a manager do not consume
-// the same new-message state from each other's /go requests.
+// the same new-message state from each other's requests.
 func (s *Service) RunFor(ctx context.Context, employeeID, viewerEmployeeID int64) (*domain.DigestReport, error) {
 	report := &domain.DigestReport{
 		EmployeeID: employeeID,
@@ -90,38 +92,15 @@ func (s *Service) RunFor(ctx context.Context, employeeID, viewerEmployeeID int64
 		return lastMessageTime(batches[i]).After(lastMessageTime(batches[j]))
 	})
 
-	for i, b := range batches {
-		if ctx.Err() != nil {
-			s.failRun(ctx, report, domain.RunStatusPartialError, ctx.Err())
-			return report, ctx.Err()
-		}
-
-		if s.summarizer != nil {
-			if limit := s.opts.MaxSummariesPerRun; limit > 0 && i >= limit {
-				report.Run.Status = domain.RunStatusPartialError
-				report.Run.ErrorMessage = fmt.Sprintf(
-					"summary limit per run reached: %d chats left for the next run", len(batches)-i,
-				)
-				break
-			}
-			if i > 0 {
-				if err := sleepCtx(ctx, s.opts.SummarizeDelay); err != nil {
-					s.failRun(ctx, report, domain.RunStatusPartialError, err)
-					return report, err
-				}
-			}
-		}
-
-		err := s.applyChatBatch(ctx, employeeID, viewerEmployeeID, report, b)
-		if errors.Is(err, domain.ErrLLMQuotaExceeded) {
-			// No point in hammering the provider for the remaining chats.
-			report.Run.Status = domain.RunStatusPartialError
-			report.Run.ErrorMessage = fmt.Sprintf(
-				"LLM daily quota exhausted: %d chats left for the next run", len(batches)-i,
-			)
-			break
-		}
+	if err := s.processBatches(ctx, employeeID, viewerEmployeeID, report, batches); err != nil {
+		s.failRun(ctx, report, domain.RunStatusPartialError, err)
+		return report, err
 	}
+
+	// Results arrive in completion order; present the newest conversations first.
+	sort.SliceStable(report.Items, func(i, j int) bool {
+		return itemTime(report.Items[i]).After(itemTime(report.Items[j]))
+	})
 
 	if err := s.recordRun(ctx, report.Run); err != nil {
 		return report, fmt.Errorf("record digest run: %w", err)
@@ -230,15 +209,143 @@ func (s *Service) collectBatches(
 	return batches, nil
 }
 
-// applyChatBatch summarizes one chat and persists its state.
-// It returns an error only when the LLM step failed, so the caller can react to quota errors.
+// processBatches summarizes chats with a bounded worker pool and applies every result
+// in this goroutine as soon as it arrives, so the report and the database are never
+// touched concurrently and finished work survives a later timeout.
+func (s *Service) processBatches(
+	ctx context.Context,
+	employeeID, viewerEmployeeID int64,
+	report *domain.DigestReport,
+	batches []fetchedChatBatch,
+) error {
+	if s.summarizer == nil {
+		for _, b := range batches {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			s.applyChatBatch(ctx, employeeID, viewerEmployeeID, report, b, nil)
+		}
+		return nil
+	}
+
+	limit := len(batches)
+	if capCfg := s.opts.MaxSummariesPerRun; capCfg > 0 && limit > capCfg {
+		limit = capCfg
+	}
+
+	// workCtx stops new LLM requests (quota hit or caller cancelled);
+	// results are still applied with the parent ctx.
+	workCtx, cancelWork := context.WithCancel(ctx)
+	defer cancelWork()
+
+	type outcome struct {
+		index int
+		res   domain.ChatSummaryResult
+		err   error
+	}
+	jobs := make(chan int)
+	results := make(chan outcome)
+
+	go func() {
+		defer close(jobs)
+		for i := 0; i < limit; i++ {
+			select {
+			case jobs <- i:
+			case <-workCtx.Done():
+				return
+			}
+		}
+	}()
+
+	var wg sync.WaitGroup
+	for w := 0; w < s.opts.SummarizeConcurrency; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			first := true
+			for i := range jobs {
+				if !first && s.opts.SummarizeDelay > 0 {
+					if err := sleepCtx(workCtx, s.opts.SummarizeDelay); err != nil {
+						return
+					}
+				}
+				first = false
+
+				b := batches[i]
+				res, err := s.summarizer.SummarizeChat(workCtx, b.chat, b.prevState, b.msgs)
+				results <- outcome{index: i, res: res, err: err}
+			}
+		}()
+	}
+	go func() {
+		wg.Wait()
+		close(results)
+	}()
+
+	var (
+		applied      int
+		failed       int
+		firstFailure string
+		quotaHit     bool
+	)
+	for o := range results {
+		b := batches[o.index]
+		switch {
+		case o.err == nil:
+			res := o.res
+			s.applyChatBatch(ctx, employeeID, viewerEmployeeID, report, b, &res)
+			applied++
+		case errors.Is(o.err, domain.ErrLLMQuotaExceeded):
+			if !quotaHit {
+				quotaHit = true
+				cancelWork()
+			}
+		case workCtx.Err() != nil:
+			// Cancelled (quota or caller): the chat is left for the next run.
+		default:
+			// Do not advance last_msg_id: these messages must be summarized on the next run.
+			failed++
+			if firstFailure == "" {
+				firstFailure = fmt.Sprintf("summarize chat %d (%s): %v", b.chat.PeerID, b.chat.Title, o.err)
+			}
+		}
+	}
+
+	if failed > 0 {
+		report.Run.Status = domain.RunStatusPartialError
+		report.Run.ErrorMessage = firstFailure
+		if failed > 1 {
+			report.Run.ErrorMessage += fmt.Sprintf(" (+%d more failed)", failed-1)
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	switch {
+	case quotaHit:
+		report.Run.Status = domain.RunStatusPartialError
+		report.Run.ErrorMessage = fmt.Sprintf(
+			"LLM daily quota exhausted: %d chats left for the next run", len(batches)-applied,
+		)
+	case limit < len(batches):
+		report.Run.Status = domain.RunStatusPartialError
+		report.Run.ErrorMessage = fmt.Sprintf(
+			"summary limit per run reached: %d chats left for the next run", len(batches)-limit,
+		)
+	}
+	return nil
+}
+
+// applyChatBatch merges the summary result (nil when no summarizer is configured)
+// into the chat state, persists it and adds the chat to the report.
 func (s *Service) applyChatBatch(
 	ctx context.Context,
 	employeeID int64,
 	viewerEmployeeID int64,
 	report *domain.DigestReport,
 	b fetchedChatBatch,
-) error {
+	res *domain.ChatSummaryResult,
+) {
 	afterMsgID := 0
 	maxMsgID := 0
 	var lastActive *time.Time
@@ -280,15 +387,7 @@ func (s *Service) applyChatBatch(
 		maxMsgID = afterMsgID
 	}
 
-	if len(b.msgs) > 0 && s.summarizer != nil {
-		res, sumErr := s.summarizer.SummarizeChat(ctx, b.chat, b.prevState, b.msgs)
-		if sumErr != nil {
-			report.Run.Status = domain.RunStatusPartialError
-			report.Run.ErrorMessage = fmt.Sprintf("summarize chat %d (%s): %v", b.chat.PeerID, b.chat.Title, sumErr)
-			// Do not advance last_msg_id: these messages must be summarized on the next run.
-			return sumErr
-		}
-
+	if res != nil && len(b.msgs) > 0 {
 		if res.Stage != "" {
 			stage = res.Stage
 		}
@@ -327,7 +426,7 @@ func (s *Service) applyChatBatch(
 	if err := s.repo.UpsertChatState(ctx, nextState); err != nil {
 		report.Run.Status = domain.RunStatusPartialError
 		report.Run.ErrorMessage = fmt.Sprintf("upsert state chat %d (%s): %v", b.chat.PeerID, b.chat.Title, err)
-		return nil
+		return
 	}
 
 	if len(b.msgs) > 0 {
@@ -341,7 +440,6 @@ func (s *Service) applyChatBatch(
 			LastActive: lastActive,
 		})
 	}
-	return nil
 }
 
 // failRun marks the run as failed/partial and persists it.
@@ -367,6 +465,13 @@ func lastMessageTime(b fetchedChatBatch) time.Time {
 		}
 	}
 	return latest
+}
+
+func itemTime(item domain.ChatDigestItem) time.Time {
+	if item.LastActive == nil {
+		return time.Time{}
+	}
+	return *item.LastActive
 }
 
 func sleepCtx(ctx context.Context, d time.Duration) error {

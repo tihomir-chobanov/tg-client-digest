@@ -137,7 +137,7 @@ func (s *Store) RecordDigestRun(ctx context.Context, run domain.DigestRun) error
 	return nil
 }
 
-func (s *Store) ListWaitingUsChats(ctx context.Context, since time.Time) ([]domain.WaitingUsChat, error) {
+func (s *Store) ListWaitingUsChats(ctx context.Context, since time.Time, employeeIDs []int64, viewerID int64) ([]domain.WaitingUsChat, error) {
 	const q = `
 		SELECT DISTINCT ON (c.employee_id, c.peer_id)
 			e.full_name,
@@ -149,10 +149,12 @@ func (s *Store) ListWaitingUsChats(ctx context.Context, since time.Time) ([]doma
 		WHERE c.stage = 'waiting_us'
 			AND e.is_active = TRUE
 			AND COALESCE(c.waiting_since_at, c.last_activity_at) >= $1
+			AND (cardinality($2::bigint[]) = 0 OR c.employee_id = ANY($2::bigint[]))
+			AND c.viewer_employee_id = $3
 		ORDER BY c.employee_id, c.peer_id, c.updated_at DESC
 	`
 
-	rows, err := s.pool.Query(ctx, q, since)
+	rows, err := s.pool.Query(ctx, q, since, employeeIDs, viewerID)
 	if err != nil {
 		return nil, fmt.Errorf("list waiting-us chats: %w", err)
 	}

@@ -1,7 +1,11 @@
 package onboarding
 
 import (
+	"bytes"
+	"context"
+	"log/slog"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -9,38 +13,88 @@ import (
 	"github.com/tihomir-chobanov/tg-client-digest/internal/domain"
 )
 
-// TestSelectDigestEmployees verifies that managers receive all reports while
-// employees receive only their own report.
-func TestSelectDigestEmployees(t *testing.T) {
-	staff := domain.Employee{ID: 1, Role: domain.RoleEmployee}
-	manager := domain.Employee{ID: 2, Role: domain.RoleManager}
-	active := []domain.Employee{staff, manager}
+func TestLogCommandOperationDurationIncludesCommandAndResultCount(t *testing.T) {
+	var output bytes.Buffer
+	previousLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&output, nil)))
+	defer slog.SetDefault(previousLogger)
 
-	t.Run("manager receives all active employees", func(t *testing.T) {
-		got := selectDigestEmployees(manager, active)
-		if len(got) != len(active) {
-			t.Fatalf("got %d employees, want %d", len(got), len(active))
+	logCommandOperationDuration(
+		context.Background(),
+		123,
+		"/check",
+		time.Now().Add(-2*time.Second),
+		4,
+		"completed",
+	)
+
+	for _, field := range []string{
+		"bot command operation completed",
+		"chat_id=123",
+		"command=/check",
+		"duration=",
+		"result_count=4",
+		"outcome=completed",
+	} {
+		if !strings.Contains(output.String(), field) {
+			t.Errorf("log output %q does not contain %q", output.String(), field)
 		}
-		for i := range active {
-			if got[i].ID != active[i].ID {
-				t.Fatalf("employee %d has ID %d, want %d", i, got[i].ID, active[i].ID)
+	}
+}
+
+func TestRunDigestsParallelUsesBoundedWorkersAndKeepsOrder(t *testing.T) {
+	employees := []domain.Employee{
+		{ID: 1}, {ID: 2}, {ID: 3}, {ID: 4}, {ID: 5},
+	}
+	started := make(chan struct{}, len(employees))
+	release := make(chan struct{})
+	var running atomic.Int32
+	var maxRunning atomic.Int32
+	runner := func(_ context.Context, employee domain.Employee, _ int64) (*domain.DigestReport, error) {
+		current := running.Add(1)
+		for maximum := maxRunning.Load(); current > maximum; maximum = maxRunning.Load() {
+			if maxRunning.CompareAndSwap(maximum, current) {
+				break
 			}
 		}
-	})
+		started <- struct{}{}
+		<-release
+		running.Add(-1)
+		return &domain.DigestReport{EmployeeID: employee.ID}, nil
+	}
+	service := New(nil, nil, 0, "", "sessions", runner, nil)
+	done := make(chan []domain.DigestReport, 1)
+	go func() {
+		done <- service.runDigestsParallel(context.Background(), employees, 99, "test")
+	}()
 
-	t.Run("employee receives only their own report", func(t *testing.T) {
-		got := selectDigestEmployees(staff, active)
-		if len(got) != 1 || got[0].ID != staff.ID {
-			t.Fatalf("got employees %#v, want only employee %d", got, staff.ID)
+	for i := 0; i < digestWorkers; i++ {
+		select {
+		case <-started:
+		case <-time.After(time.Second):
+			close(release)
+			t.Fatal("parallel digest workers did not start")
 		}
-	})
+	}
+	close(release)
 
-	t.Run("unknown role receives no reports", func(t *testing.T) {
-		got := selectDigestEmployees(domain.Employee{ID: 3, Role: "unknown"}, active)
-		if len(got) != 0 {
-			t.Fatalf("got %d employees, want none", len(got))
+	var reports []domain.DigestReport
+	select {
+	case reports = <-done:
+	case <-time.After(time.Second):
+		t.Fatal("parallel digest runs did not finish")
+	}
+	if got := maxRunning.Load(); got != digestWorkers {
+		t.Fatalf("maximum concurrent runs = %d, want %d", got, digestWorkers)
+	}
+	if len(reports) != len(employees) {
+		t.Fatalf("got %d reports, want %d", len(reports), len(employees))
+	}
+	for i, report := range reports {
+		if report.EmployeeID != employees[i].ID {
+			t.Fatalf("report %d has employee ID %d, want %d", i, report.EmployeeID, employees[i].ID)
 		}
-	})
+	}
 }
 
 // TestReserveDigestRunsPreventsConcurrentRuns verifies that one digest run is

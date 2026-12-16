@@ -23,10 +23,11 @@ func RunEmployee(
 
 	client := tgclient.New(cfg.TGAPIID, cfg.TGAPIHash, cfg.TGPhone, sessionPath)
 	service := digest.NewService(client, repo, summarizer, digest.Options{
-		FolderName:         folderName,
-		InitialMessagePool: 10,
-		StepDelay:          300 * time.Millisecond,
-		SummarizeDelay:     time.Duration(cfg.LLMRequestDelayMs) * time.Millisecond,
+		FolderName:           folderName,
+		InitialMessagePool:   10,
+		StepDelay:            time.Duration(cfg.TGStepDelayMs) * time.Millisecond,
+		SummarizeDelay:       time.Duration(cfg.LLMRequestDelayMs) * time.Millisecond,
+		SummarizeConcurrency: cfg.LLMConcurrency,
 	})
 
 	viewerEmployeeID := emp.ID

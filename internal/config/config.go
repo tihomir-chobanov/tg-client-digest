@@ -31,6 +31,8 @@ type Config struct {
 	LLMMaxTokens      int
 	LLMRequestDelayMs int
 	LLMRetryDelayMs   int
+	LLMConcurrency    int
+	TGStepDelayMs     int
 
 	TGBotToken string
 	TGChatID   int64
@@ -139,11 +141,20 @@ func Load() (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
-	llmRequestDelayMs, err := positiveIntEnv("LLM_REQUEST_DELAY_MS", 1000)
+	llmRequestDelayMs, err := nonNegativeIntEnv("LLM_REQUEST_DELAY_MS", 0)
+	if err != nil {
+		return nil, err
+	}
+	tgStepDelayMs, err := nonNegativeIntEnv("TG_STEP_DELAY_MS", 300)
 	if err != nil {
 		return nil, err
 	}
 	llmRetryDelayMs, err := positiveIntEnv("LLM_RETRY_DELAY_MS", 15000)
+	if err != nil {
+		return nil, err
+	}
+
+	llmConcurrency, err := positiveIntEnv("LLM_CONCURRENCY", 4)
 	if err != nil {
 		return nil, err
 	}
@@ -177,7 +188,24 @@ func Load() (*Config, error) {
 		LLMMaxTokens:      llmMaxTokens,
 		LLMRequestDelayMs: llmRequestDelayMs,
 		LLMRetryDelayMs:   llmRetryDelayMs,
+		LLMConcurrency:    llmConcurrency,
+		TGStepDelayMs:     tgStepDelayMs,
 		TGBotToken:        tgBotToken,
 		TGChatID:          tgChatID,
 	}, nil
+}
+
+func nonNegativeIntEnv(name string, fallback int) (int, error) {
+	raw := strings.TrimSpace(os.Getenv(name))
+	if raw == "" {
+		return fallback, nil
+	}
+	value, err := strconv.Atoi(raw)
+	if err != nil {
+		return 0, fmt.Errorf("invalid %s: %w", name, err)
+	}
+	if value < 0 {
+		return 0, fmt.Errorf("invalid %s: must not be negative", name)
+	}
+	return value, nil
 }

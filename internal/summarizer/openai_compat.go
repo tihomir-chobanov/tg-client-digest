@@ -239,7 +239,6 @@ func normalizeStage(stage domain.Stage, prev *domain.ChatState) domain.Stage {
 
 const maxLLMAttempts = 3
 
-
 // postWithRetry retries transient failures (network errors, per-minute 429 and 5xx)
 // with a short backoff, but stops immediately on daily quota limits (RPD/TPD).
 func (c *Client) postWithRetry(ctx context.Context, payload []byte) ([]byte, error) {
@@ -272,7 +271,7 @@ func (c *Client) postWithRetry(ctx context.Context, payload []byte) ([]byte, err
 				"status", status,
 				"detail", errDetail,
 			)
-		return nil, fmt.Errorf("%w: %v", domain.ErrLLMQuotaExceeded, lastErr)
+			return nil, fmt.Errorf("%w: %v", domain.ErrLLMQuotaExceeded, lastErr)
 		}
 
 		if !isRetryableStatus(status) {
@@ -351,7 +350,9 @@ func isDailyQuotaExhausted(body string) bool {
 		strings.Contains(lower, "tokens per day") ||
 		strings.Contains(lower, "(rpd)") ||
 		strings.Contains(lower, "(tpd)") ||
-		strings.Contains(lower, "per day")
+		strings.Contains(lower, "per day") ||
+		strings.Contains(lower, "insufficient_quota") ||
+		strings.Contains(lower, "credit_balance_exhausted")
 }
 
 func isRetryableStatus(code int) bool {

@@ -196,9 +196,9 @@ Start the Telegram bot after PostgreSQL and migrations are ready:
 go run ./cmd/bot
 ```
 
-Registered employees can send `/go` to generate and receive a report for their own Telegram chats. Managers can send `/go` to run the reader across all active employees and receive the consolidated report. `/help` lists the commands available to the current role. Access is determined from the active employee role in the database.
+Employees can send `/check` to see only their own chats that need a reply from us in the last two days. Managers can use `/check` to review active employees' chats and `/go` for the deprecated consolidated report across all active employees. `/go` is manager-only. `/help` lists the commands available to the current role; access is determined from the active employee role in the database.
 
-Concurrent `/go` runs for the same employee are blocked until the active run finishes.
+Manager `/go` processes up to three employees concurrently; concurrent digest runs for the same employee are blocked until the active run finishes.
 
 ### 🕘 Scheduled Manager Digest
 
