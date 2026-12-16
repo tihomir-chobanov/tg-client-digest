@@ -218,13 +218,13 @@ func (s *Service) handleHelp(ctx context.Context, chatID int64) {
 }
 
 func (s *Service) handleEmployees(ctx context.Context, chatID int64) {
-	isManager, err := s.store.IsActiveManager(ctx, chatID)
+	manager, err := s.store.GetActiveEmployeeByChatID(ctx, chatID)
 	if err != nil {
-		slog.ErrorContext(ctx, "failed to check manager for employees command", "chat_id", chatID, "error", err)
+		slog.ErrorContext(ctx, "failed to load manager for check", "chat_id", chatID, "error", err)
 		s.reply(chatID, msgFailed)
 		return
 	}
-	if !isManager {
+	if manager == nil || manager.Role != domain.RoleManager {
 		s.reply(chatID, msgManagersOnly)
 		return
 	}
@@ -239,13 +239,13 @@ func (s *Service) handleEmployees(ctx context.Context, chatID int64) {
 }
 
 func (s *Service) handleCheck(ctx context.Context, chatID int64) {
-	isManager, err := s.store.IsActiveManager(ctx, chatID)
+	manager, err := s.store.GetActiveEmployeeByChatID(ctx, chatID)
 	if err != nil {
-		slog.ErrorContext(ctx, "failed to check manager for waiting-us command", "chat_id", chatID, "error", err)
+		slog.ErrorContext(ctx, "failed to load manager for check", "chat_id", chatID, "error", err)
 		s.reply(chatID, msgFailed)
 		return
 	}
-	if !isManager {
+	if manager == nil || manager.Role != domain.RoleManager {
 		s.reply(chatID, msgManagersOnly)
 		return
 	}
@@ -273,24 +273,39 @@ func (s *Service) handleCheck(ctx context.Context, chatID int64) {
 	s.reply(chatID, "Проверяю актуальное состояние чатов за последние 2 дня...")
 	go func() {
 		defer s.releaseDigestRuns(employees)
+
+		var wg sync.WaitGroup
 		for _, employee := range employees {
-			if ctx.Err() != nil {
-				return
-			}
-			runCtx, cancelRun := context.WithTimeout(ctx, digestRunTimeout)
-			slog.InfoContext(runCtx, "employee waiting-us check started",
-				"employee_id", employee.ID,
-				"employee_name", employee.FullName,
-			)
-			_, runErr := s.runDigest(runCtx, employee, employee.ID)
-			cancelRun()
-			if runErr != nil {
-				slog.ErrorContext(ctx, "employee waiting-us check failed",
+			wg.Add(1)
+			go func(employee domain.Employee) {
+				defer wg.Done()
+				runCtx, cancelRun := context.WithTimeout(ctx, digestRunTimeout)
+				defer cancelRun()
+
+				started := time.Now()
+				slog.InfoContext(runCtx, "employee waiting-us check started",
 					"employee_id", employee.ID,
 					"employee_name", employee.FullName,
-					"error", runErr,
 				)
-			}
+				// The manager is the viewer, so personal employee cursors stay untouched.
+				_, runErr := s.runDigest(runCtx, employee, manager.ID)
+				if runErr != nil {
+					slog.ErrorContext(ctx, "employee waiting-us check failed",
+						"employee_id", employee.ID,
+						"employee_name", employee.FullName,
+						"error", runErr,
+					)
+				}
+				slog.InfoContext(ctx, "employee waiting-us check finished",
+					"employee_id", employee.ID,
+					"employee_name", employee.FullName,
+					"duration", time.Since(started).Round(time.Second),
+				)
+			}(employee)
+		}
+		wg.Wait()
+		if ctx.Err() != nil {
+			return
 		}
 
 		since := time.Now().Add(-48 * time.Hour)
@@ -300,7 +315,7 @@ func (s *Service) handleCheck(ctx context.Context, chatID int64) {
 			s.reply(chatID, msgFailed)
 			return
 		}
-		s.reply(chatID, formatWaitingUsChats(chats, time.Now()))
+		s.replyLong(chatID, formatWaitingUsChats(chats, time.Now()))
 	}()
 }
 
@@ -905,4 +920,21 @@ func newToken() (string, error) {
 		return "", err
 	}
 	return base64.RawURLEncoding.EncodeToString(b), nil
+}
+
+
+// replyLong splits a long HTML message on line boundaries to stay under Telegram's 4096-char limit.
+func (s *Service) replyLong(chatID int64, htmlText string) {
+	const limit = 3900
+	for len(htmlText) > limit {
+		cut := strings.LastIndex(htmlText[:limit], "\n")
+		if cut <= 0 {
+			cut = limit
+		}
+		s.reply(chatID, htmlText[:cut])
+		htmlText = strings.TrimLeft(htmlText[cut:], "\n")
+	}
+	if htmlText != "" {
+		s.reply(chatID, htmlText)
+	}
 }
