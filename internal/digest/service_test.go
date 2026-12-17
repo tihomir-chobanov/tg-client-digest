@@ -18,6 +18,7 @@ type testBatchReader struct {
 	err          error
 }
 
+// FetchFolderActivity returns the configured batch and records the requested cursor.
 func (r *testBatchReader) FetchFolderActivity(
 	ctx context.Context,
 	folderName string,
@@ -36,10 +37,12 @@ func (r *testBatchReader) FetchFolderActivity(
 	return []domain.FolderChatMessages{{Chat: r.chat, Messages: r.messages}}, nil
 }
 
+// ListFolderChats returns the configured chat for digest tests.
 func (r *testBatchReader) ListFolderChats(ctx context.Context, folderName string) ([]domain.FolderChat, error) {
 	return []domain.FolderChat{r.chat}, nil
 }
 
+// FetchNewMessages returns configured messages and records the requested cursor.
 func (r *testBatchReader) FetchNewMessages(
 	ctx context.Context,
 	chat domain.FolderChat,
@@ -60,35 +63,39 @@ type testStateRepo struct {
 	updateTitleErr error
 }
 
-func stateKey(viewerEmployeeID, employeeID, peerID int64) string {
-	return fmt.Sprintf("%d:%d:%d", viewerEmployeeID, employeeID, peerID)
+// stateKey creates the composite key used by the in-memory state repository.
+func stateKey(viewerEmployeeID, employeeID int64, peerType domain.PeerType, peerID int64) string {
+	return fmt.Sprintf("%d:%d:%s:%d", viewerEmployeeID, employeeID, peerType, peerID)
 }
 
-func (r *testStateRepo) GetChatState(ctx context.Context, viewerEmployeeID, employeeID, peerID int64) (*domain.ChatState, error) {
+// GetChatState returns a copy of the stored chat state or the configured error.
+func (r *testStateRepo) GetChatState(ctx context.Context, viewerEmployeeID, employeeID int64, peerType domain.PeerType, peerID int64) (*domain.ChatState, error) {
 	if r.getErr != nil {
 		return nil, r.getErr
 	}
-	if state := r.states[stateKey(viewerEmployeeID, employeeID, peerID)]; state != nil {
+	if state := r.states[stateKey(viewerEmployeeID, employeeID, peerType, peerID)]; state != nil {
 		copy := *state
 		return &copy, nil
 	}
 	return nil, nil
 }
 
+// UpsertChatState records and stores a chat state for digest tests.
 func (r *testStateRepo) UpsertChatState(ctx context.Context, state domain.ChatState) error {
 	if r.upsertErr != nil {
 		return r.upsertErr
 	}
 	r.upserts = append(r.upserts, state)
-	r.states[stateKey(state.ViewerEmployeeID, state.EmployeeID, state.PeerID)] = &state
+	r.states[stateKey(state.ViewerEmployeeID, state.EmployeeID, state.PeerType, state.PeerID)] = &state
 	return nil
 }
 
-func (r *testStateRepo) UpdateChatTitle(ctx context.Context, viewerEmployeeID, employeeID, peerID int64, title string) error {
+// UpdateChatTitle changes a stored test title and records the update.
+func (r *testStateRepo) UpdateChatTitle(ctx context.Context, viewerEmployeeID, employeeID int64, peerType domain.PeerType, peerID int64, title string) error {
 	if r.updateTitleErr != nil {
 		return r.updateTitleErr
 	}
-	key := stateKey(viewerEmployeeID, employeeID, peerID)
+	key := stateKey(viewerEmployeeID, employeeID, peerType, peerID)
 	state := *r.states[key]
 	state.Title = title
 	r.states[key] = &state
@@ -96,6 +103,7 @@ func (r *testStateRepo) UpdateChatTitle(ctx context.Context, viewerEmployeeID, e
 	return nil
 }
 
+// RecordDigestRun captures a digest run for assertions.
 func (r *testStateRepo) RecordDigestRun(ctx context.Context, run domain.DigestRun) error {
 	r.digestRuns = append(r.digestRuns, run)
 	return nil
@@ -123,14 +131,14 @@ func (s *testSummarizer) SummarizeChat(
 func TestRunForKeepsMessageCursorsSeparatePerViewer(t *testing.T) {
 	chat := domain.FolderChat{PeerID: 100, PeerType: domain.PeerTypeUser, Title: "Client"}
 	repo := &testStateRepo{states: make(map[string]*domain.ChatState)}
-	repo.states[stateKey(20, 10, chat.PeerID)] = &domain.ChatState{
+	repo.states[stateKey(20, 10, chat.PeerType, chat.PeerID)] = &domain.ChatState{
 		ViewerEmployeeID: 20,
 		EmployeeID:       10,
 		PeerID:           chat.PeerID,
 		LastMsgID:        120,
 		Stage:            domain.StageWaitingUs,
 	}
-	repo.states[stateKey(30, 10, chat.PeerID)] = &domain.ChatState{
+	repo.states[stateKey(30, 10, chat.PeerType, chat.PeerID)] = &domain.ChatState{
 		ViewerEmployeeID: 30,
 		EmployeeID:       10,
 		PeerID:           chat.PeerID,
@@ -172,6 +180,7 @@ func TestRunForKeepsMessageCursorsSeparatePerViewer(t *testing.T) {
 	}
 }
 
+// TestEmptyBatchSkipsSummarizer verifies that a chat without new messages avoids LLM work.
 func TestEmptyBatchSkipsSummarizer(t *testing.T) {
 	chat := domain.FolderChat{PeerID: 199, PeerType: domain.PeerTypeChat, Title: "Group"}
 	repo := &testStateRepo{states: make(map[string]*domain.ChatState)}
@@ -194,6 +203,7 @@ func TestEmptyBatchSkipsSummarizer(t *testing.T) {
 	}
 }
 
+// TestEmptyBatchRefreshesResolvedTitle verifies title refresh without moving the message cursor.
 func TestEmptyBatchRefreshesResolvedTitle(t *testing.T) {
 	chat := domain.FolderChat{
 		PeerID:        201,
@@ -202,7 +212,7 @@ func TestEmptyBatchRefreshesResolvedTitle(t *testing.T) {
 		TitleResolved: true,
 	}
 	repo := &testStateRepo{states: make(map[string]*domain.ChatState)}
-	key := stateKey(10, 10, chat.PeerID)
+	key := stateKey(10, 10, chat.PeerType, chat.PeerID)
 	repo.states[key] = &domain.ChatState{
 		ViewerEmployeeID: 10,
 		EmployeeID:       10,
@@ -233,6 +243,7 @@ func TestEmptyBatchRefreshesResolvedTitle(t *testing.T) {
 	}
 }
 
+// TestEmptyBatchDoesNotReplaceTitleWithFallback preserves a known title when lookup is unresolved.
 func TestEmptyBatchDoesNotReplaceTitleWithFallback(t *testing.T) {
 	chat := domain.FolderChat{
 		PeerID:        202,
@@ -241,7 +252,7 @@ func TestEmptyBatchDoesNotReplaceTitleWithFallback(t *testing.T) {
 		TitleResolved: false,
 	}
 	repo := &testStateRepo{states: make(map[string]*domain.ChatState)}
-	key := stateKey(10, 10, chat.PeerID)
+	key := stateKey(10, 10, chat.PeerType, chat.PeerID)
 	repo.states[key] = &domain.ChatState{
 		ViewerEmployeeID: 10,
 		EmployeeID:       10,
@@ -262,6 +273,7 @@ func TestEmptyBatchDoesNotReplaceTitleWithFallback(t *testing.T) {
 	}
 }
 
+// TestBatchErrorReturnsPartialReport verifies a reader failure returns a failed report with its cause.
 func TestBatchErrorReturnsPartialReport(t *testing.T) {
 	reader := &testBatchReader{
 		chat: domain.FolderChat{PeerID: 200, PeerType: domain.PeerTypeChat, Title: "Group"},
@@ -285,11 +297,12 @@ func TestBatchErrorReturnsPartialReport(t *testing.T) {
 	}
 }
 
+// TestOutgoingLastMessageClearsWaitingUs verifies an outgoing message clears the pending reply state.
 func TestOutgoingLastMessageClearsWaitingUs(t *testing.T) {
 	chat := domain.FolderChat{PeerID: 300, PeerType: domain.PeerTypeUser, Title: "Client"}
 	repo := &testStateRepo{states: make(map[string]*domain.ChatState)}
 	waitingSince := time.Unix(1700000000, 0).UTC()
-	repo.states[stateKey(10, 10, chat.PeerID)] = &domain.ChatState{
+	repo.states[stateKey(10, 10, chat.PeerType, chat.PeerID)] = &domain.ChatState{
 		ViewerEmployeeID: 10,
 		EmployeeID:       10,
 		PeerID:           chat.PeerID,

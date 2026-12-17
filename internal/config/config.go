@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"strconv"
@@ -35,14 +36,14 @@ type Config struct {
 	TGStepDelayMs     int
 
 	TGBotToken string
-	TGChatID   int64
 }
 
+// DatabaseURL builds a PostgreSQL connection URL from the configured database fields.
 func (c *Config) DatabaseURL() string {
 	u := &url.URL{
 		Scheme: "postgres",
 		User:   url.UserPassword(c.DBUser, c.DBPass),
-		Host:   fmt.Sprintf("%s:%s", c.DBHost, c.DBPort),
+		Host:   net.JoinHostPort(c.DBHost, c.DBPort),
 		Path:   c.DBName,
 	}
 	q := u.Query()
@@ -51,6 +52,7 @@ func (c *Config) DatabaseURL() string {
 	return u.String()
 }
 
+// positiveIntEnv reads a positive integer environment value or returns its fallback.
 func positiveIntEnv(name string, fallback int) (int, error) {
 	raw := strings.TrimSpace(os.Getenv(name))
 	if raw == "" {
@@ -66,9 +68,11 @@ func positiveIntEnv(name string, fallback int) (int, error) {
 	return value, nil
 }
 
+// Load reads application settings from the environment and optional .env file.
 func Load() (*Config, error) {
-	// Load local .env file if present; ignore error when relying on system env vars
-	_ = godotenv.Load()
+	if err := godotenv.Load(); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("load .env: %w", err)
+	}
 
 	rawID := strings.TrimSpace(os.Getenv("TG_API_ID"))
 	if rawID == "" {
@@ -78,6 +82,9 @@ func Load() (*Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("invalid TG_API_ID: %w", err)
 	}
+	if apiID <= 0 {
+		return nil, errors.New("invalid TG_API_ID: must be greater than 0")
+	}
 
 	apiHash := strings.TrimSpace(os.Getenv("TG_API_HASH"))
 	if apiHash == "" {
@@ -85,9 +92,6 @@ func Load() (*Config, error) {
 	}
 
 	phone := strings.TrimSpace(os.Getenv("TG_PHONE"))
-	if phone == "" {
-		return nil, errors.New("TG_PHONE is required")
-	}
 
 	folder := strings.TrimSpace(os.Getenv("TG_FOLDER_NAME"))
 	if folder == "" {
@@ -161,15 +165,6 @@ func Load() (*Config, error) {
 
 	tgBotToken := strings.TrimSpace(os.Getenv("TG_BOT_TOKEN"))
 
-	var tgChatID int64
-	if rawChatID := strings.TrimSpace(os.Getenv("TG_CHAT_ID")); rawChatID != "" {
-		parsedID, err := strconv.ParseInt(rawChatID, 10, 64)
-		if err != nil {
-			return nil, fmt.Errorf("invalid TG_CHAT_ID: %w", err)
-		}
-		tgChatID = parsedID
-	}
-
 	return &Config{
 		TGAPIID:           apiID,
 		TGAPIHash:         apiHash,
@@ -191,10 +186,10 @@ func Load() (*Config, error) {
 		LLMConcurrency:    llmConcurrency,
 		TGStepDelayMs:     tgStepDelayMs,
 		TGBotToken:        tgBotToken,
-		TGChatID:          tgChatID,
 	}, nil
 }
 
+// nonNegativeIntEnv reads a non-negative integer environment value or its fallback.
 func nonNegativeIntEnv(name string, fallback int) (int, error) {
 	raw := strings.TrimSpace(os.Getenv(name))
 	if raw == "" {

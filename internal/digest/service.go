@@ -32,6 +32,11 @@ type fetchedChatBatch struct {
 	msgs      []domain.Message
 }
 
+type chatStateKey struct {
+	peerType domain.PeerType
+	peerID   int64
+}
+
 type Service struct {
 	reader     domain.ChatReader
 	repo       domain.StateRepository
@@ -39,6 +44,7 @@ type Service struct {
 	opts       Options
 }
 
+// NewService creates a digest processor with normalized default options.
 func NewService(
 	reader domain.ChatReader,
 	repo domain.StateRepository,
@@ -117,7 +123,7 @@ func (s *Service) collectBatches(
 	report *domain.DigestReport,
 ) ([]fetchedChatBatch, error) {
 	if batchReader, ok := s.reader.(domain.BatchChatReader); ok {
-		prevStatesByPeer := make(map[int64]*domain.ChatState)
+		prevStatesByPeer := make(map[chatStateKey]*domain.ChatState)
 
 		rawBatches, err := batchReader.FetchFolderActivity(
 			ctx,
@@ -125,11 +131,11 @@ func (s *Service) collectBatches(
 			s.opts.InitialMessagePool,
 			s.opts.StepDelay,
 			func(ctx context.Context, chat domain.FolderChat) (int, error) {
-				prevState, stateErr := s.repo.GetChatState(ctx, viewerEmployeeID, employeeID, chat.PeerID)
+				prevState, stateErr := s.repo.GetChatState(ctx, viewerEmployeeID, employeeID, chat.PeerType, chat.PeerID)
 				if stateErr != nil {
 					return 0, stateErr
 				}
-				prevStatesByPeer[chat.PeerID] = prevState
+				prevStatesByPeer[chatStateKey{peerType: chat.PeerType, peerID: chat.PeerID}] = prevState
 				if prevState != nil {
 					return prevState.LastMsgID, nil
 				}
@@ -144,15 +150,16 @@ func (s *Service) collectBatches(
 		report.Run.ChatsChecked = len(rawBatches)
 		batches := make([]fetchedChatBatch, 0, len(rawBatches))
 		for _, item := range rawBatches {
-			prevState := prevStatesByPeer[item.Chat.PeerID]
+			prevState := prevStatesByPeer[chatStateKey{peerType: item.Chat.PeerType, peerID: item.Chat.PeerID}]
 			if len(item.Messages) == 0 {
 				if prevState != nil && item.Chat.TitleResolved && prevState.Title != item.Chat.Title {
-					if err := s.repo.UpdateChatTitle(ctx, viewerEmployeeID, employeeID, item.Chat.PeerID, item.Chat.Title); err != nil {
+					if err := s.repo.UpdateChatTitle(ctx, viewerEmployeeID, employeeID, item.Chat.PeerType, item.Chat.PeerID, item.Chat.Title); err != nil {
 						report.Run.Status = domain.RunStatusPartialError
 						titleErr := fmt.Sprintf("update chat title %d (%s): %v", item.Chat.PeerID, item.Chat.Title, err)
 						slog.ErrorContext(ctx, "failed to update resolved chat title",
 							"employee_id", employeeID,
 							"viewer_employee_id", viewerEmployeeID,
+							"peer_type", item.Chat.PeerType,
 							"peer_id", item.Chat.PeerID,
 							"title", item.Chat.Title,
 							"error", err,
@@ -197,7 +204,7 @@ func (s *Service) collectBatches(
 			}
 		}
 
-		prevState, err := s.repo.GetChatState(ctx, viewerEmployeeID, employeeID, chat.PeerID)
+		prevState, err := s.repo.GetChatState(ctx, viewerEmployeeID, employeeID, chat.PeerType, chat.PeerID)
 		if err != nil {
 			report.Run.Status = domain.RunStatusPartialError
 			report.Run.ErrorMessage = fmt.Sprintf("chat %d (%s): %v", chat.PeerID, chat.Title, err)
@@ -476,6 +483,7 @@ func (s *Service) recordRun(ctx context.Context, run domain.DigestRun) error {
 	return s.repo.RecordDigestRun(saveCtx, run)
 }
 
+// lastMessageTime returns the newest timestamp in a fetched chat batch.
 func lastMessageTime(b fetchedChatBatch) time.Time {
 	var latest time.Time
 	for _, m := range b.msgs {
@@ -486,6 +494,7 @@ func lastMessageTime(b fetchedChatBatch) time.Time {
 	return latest
 }
 
+// itemTime returns a digest item's activity time, or zero when it is unavailable.
 func itemTime(item domain.ChatDigestItem) time.Time {
 	if item.LastActive == nil {
 		return time.Time{}
@@ -493,6 +502,7 @@ func itemTime(item domain.ChatDigestItem) time.Time {
 	return *item.LastActive
 }
 
+// sleepCtx waits for the requested duration or returns when the context is cancelled.
 func sleepCtx(ctx context.Context, d time.Duration) error {
 	timer := time.NewTimer(d)
 	defer timer.Stop()

@@ -10,6 +10,7 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/tihomir-chobanov/tg-client-digest/internal/config"
 	"github.com/tihomir-chobanov/tg-client-digest/internal/domain"
@@ -33,6 +34,7 @@ func parseAudience(audience string) (sendToEmployees, sendToManagers bool, err e
 	}
 }
 
+// main runs digest processing for active employees and optionally sends reports.
 func main() {
 	jsonOut := flag.Bool("json", false, "print digest reports as JSON")
 	notifyOut := flag.Bool("notify", true, "send digest reports via Telegram bot when configured")
@@ -76,8 +78,10 @@ func main() {
 			cfg.LLMBaseURL,
 			cfg.LLMAPIKey,
 			cfg.LLMModel,
-			cfg.LLMMaxTokens,
-			cfg.LLMRetryDelayMs,
+			summarizer.Options{
+				MaxTokens:  cfg.LLMMaxTokens,
+				RetryDelay: time.Duration(cfg.LLMRetryDelayMs) * time.Millisecond,
+			},
 		)
 	}
 

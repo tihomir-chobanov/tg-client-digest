@@ -11,6 +11,7 @@ import (
 	"github.com/tihomir-chobanov/tg-client-digest/internal/tgclient"
 )
 
+// RunEmployee authenticates an employee's Telegram account and runs their digest.
 func RunEmployee(
 	ctx context.Context,
 	cfg *config.Config,

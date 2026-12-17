@@ -5,13 +5,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"strings"
 	"time"
+
+	"github.com/tihomir-chobanov/tg-client-digest/internal/httpx"
 )
 
 const apiBase = "https://api.telegram.org"
@@ -21,6 +21,7 @@ type Client struct {
 	http  *http.Client
 }
 
+// New creates a Telegram Bot API client for the supplied bot token.
 func New(token string) *Client {
 	return &Client{
 		token: strings.TrimSpace(token),
@@ -80,6 +81,7 @@ type envelope struct {
 	Description string          `json:"description"`
 }
 
+// call sends a JSON request to a Bot API method and decodes its result.
 func (c *Client) call(ctx context.Context, method string, params, out any) error {
 	body, err := json.Marshal(params)
 	if err != nil {
@@ -95,12 +97,7 @@ func (c *Client) call(ctx context.Context, method string, params, out any) error
 
 	resp, err := c.http.Do(req)
 	if err != nil {
-		// *url.Error embeds the full URL, which contains the bot token. Strip it.
-		var ue *url.Error
-		if errors.As(err, &ue) {
-			err = ue.Err
-		}
-		return fmt.Errorf("%s: %w", method, err)
+		return fmt.Errorf("%s: %w", method, httpx.WithoutURL(err))
 	}
 	defer resp.Body.Close()
 
@@ -124,6 +121,7 @@ func (c *Client) call(ctx context.Context, method string, params, out any) error
 	return nil
 }
 
+// GetMe returns the Telegram account associated with this bot token.
 func (c *Client) GetMe(ctx context.Context) (*User, error) {
 	var u User
 	if err := c.call(ctx, "getMe", struct{}{}, &u); err != nil {
@@ -166,6 +164,7 @@ func (c *Client) SendMessageMarkup(ctx context.Context, chatID int64, htmlText s
 	return m.MessageID, nil
 }
 
+// EditMessageText updates an existing HTML-formatted Telegram message.
 func (c *Client) EditMessageText(ctx context.Context, chatID int64, messageID int, htmlText string) error {
 	return c.call(ctx, "editMessageText", map[string]any{
 		"chat_id":                  chatID,
@@ -176,6 +175,7 @@ func (c *Client) EditMessageText(ctx context.Context, chatID int64, messageID in
 	}, nil)
 }
 
+// DeleteMessage removes a message from a Telegram chat.
 func (c *Client) DeleteMessage(ctx context.Context, chatID int64, messageID int) error {
 	return c.call(ctx, "deleteMessage", map[string]any{
 		"chat_id":    chatID,

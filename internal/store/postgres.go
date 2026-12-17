@@ -15,6 +15,33 @@ type Store struct {
 	pool *pgxpool.Pool
 }
 
+type rowScanner interface {
+	// Scan copies the current database row into the provided destinations.
+	Scan(dest ...any) error
+}
+
+// scanEmployee maps one database row into an employee domain value.
+func scanEmployee(row rowScanner) (domain.Employee, error) {
+	var employee domain.Employee
+	var role string
+	if err := row.Scan(
+		&employee.ID,
+		&employee.FullName,
+		&role,
+		&employee.TGChatID,
+		&employee.FolderName,
+		&employee.SessionPath,
+		&employee.IsActive,
+		&employee.CreatedAt,
+		&employee.UpdatedAt,
+	); err != nil {
+		return domain.Employee{}, err
+	}
+	employee.Role = domain.Role(role)
+	return employee, nil
+}
+
+// New opens and verifies a PostgreSQL connection pool.
 func New(ctx context.Context, databaseURL string) (*Store, error) {
 	pool, err := pgxpool.New(ctx, databaseURL)
 	if err != nil {
@@ -27,17 +54,19 @@ func New(ctx context.Context, databaseURL string) (*Store, error) {
 	return &Store{pool: pool}, nil
 }
 
+// Close releases the PostgreSQL connection pool.
 func (s *Store) Close() {
 	if s.pool != nil {
 		s.pool.Close()
 	}
 }
 
-func (s *Store) GetChatState(ctx context.Context, viewerEmployeeID, employeeID, peerID int64) (*domain.ChatState, error) {
+// GetChatState loads the saved digest state for a viewer and Telegram peer.
+func (s *Store) GetChatState(ctx context.Context, viewerEmployeeID, employeeID int64, peerType domain.PeerType, peerID int64) (*domain.ChatState, error) {
 	const q = `
 		SELECT viewer_employee_id, employee_id, peer_id, peer_type, title, last_msg_id, stage, last_summary, last_activity_at, waiting_since_at
 		FROM client_chats
-		WHERE viewer_employee_id = $1 AND employee_id = $2 AND peer_id = $3
+		WHERE viewer_employee_id = $1 AND employee_id = $2 AND peer_type = $3 AND peer_id = $4
 	`
 
 	var state domain.ChatState
@@ -45,7 +74,7 @@ func (s *Store) GetChatState(ctx context.Context, viewerEmployeeID, employeeID, 
 	var lastActivity *time.Time
 	var waitingSince *time.Time
 
-	err := s.pool.QueryRow(ctx, q, viewerEmployeeID, employeeID, peerID).Scan(
+	err := s.pool.QueryRow(ctx, q, viewerEmployeeID, employeeID, peerType, peerID).Scan(
 		&state.ViewerEmployeeID,
 		&state.EmployeeID,
 		&state.PeerID,
@@ -61,7 +90,7 @@ func (s *Store) GetChatState(ctx context.Context, viewerEmployeeID, employeeID, 
 		return nil, nil
 	}
 	if err != nil {
-		return nil, fmt.Errorf("get chat state (employee=%d, peer=%d): %w", employeeID, peerID, err)
+		return nil, fmt.Errorf("get chat state (employee=%d, peer_type=%s, peer=%d): %w", employeeID, peerType, peerID, err)
 	}
 
 	state.Stage = domain.Stage(stageStr)
@@ -70,13 +99,14 @@ func (s *Store) GetChatState(ctx context.Context, viewerEmployeeID, employeeID, 
 	return &state, nil
 }
 
+// UpsertChatState inserts or updates the saved digest state for a chat.
 func (s *Store) UpsertChatState(ctx context.Context, state domain.ChatState) error {
 	const q = `
 		INSERT INTO client_chats (
 			viewer_employee_id, employee_id, peer_id, peer_type, title, last_msg_id, stage, last_summary, last_activity_at, waiting_since_at, updated_at
 		)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NOW())
-		ON CONFLICT (viewer_employee_id, employee_id, peer_id) DO UPDATE SET
+		ON CONFLICT (viewer_employee_id, employee_id, peer_type, peer_id) DO UPDATE SET
 			peer_type = EXCLUDED.peer_type,
 			title = EXCLUDED.title,
 			last_msg_id = GREATEST(client_chats.last_msg_id, EXCLUDED.last_msg_id),
@@ -108,25 +138,28 @@ func (s *Store) UpsertChatState(ctx context.Context, state domain.ChatState) err
 		state.WaitingUsSince,
 	)
 	if err != nil {
-		return fmt.Errorf("upsert chat state (employee=%d, peer=%d): %w", state.EmployeeID, state.PeerID, err)
+		return fmt.Errorf("upsert chat state (employee=%d, peer_type=%s, peer=%d): %w", state.EmployeeID, state.PeerType, state.PeerID, err)
 	}
 	return nil
 }
 
-func (s *Store) UpdateChatTitle(ctx context.Context, viewerEmployeeID, employeeID, peerID int64, title string) error {
+// UpdateChatTitle refreshes the stored title for a viewer's chat record.
+func (s *Store) UpdateChatTitle(ctx context.Context, viewerEmployeeID, employeeID int64, peerType domain.PeerType, peerID int64, title string) error {
 	const q = `
 		UPDATE client_chats
 		SET title = $1, updated_at = NOW()
 		WHERE viewer_employee_id = $2
 			AND employee_id = $3
-			AND peer_id = $4
+			AND peer_type = $4
+			AND peer_id = $5
 	`
-	if _, err := s.pool.Exec(ctx, q, title, viewerEmployeeID, employeeID, peerID); err != nil {
-		return fmt.Errorf("update chat title (employee=%d, peer=%d): %w", employeeID, peerID, err)
+	if _, err := s.pool.Exec(ctx, q, title, viewerEmployeeID, employeeID, peerType, peerID); err != nil {
+		return fmt.Errorf("update chat title (employee=%d, peer_type=%s, peer=%d): %w", employeeID, peerType, peerID, err)
 	}
 	return nil
 }
 
+// RecordDigestRun stores the outcome and counters for a completed digest run.
 func (s *Store) RecordDigestRun(ctx context.Context, run domain.DigestRun) error {
 	const q = `
 		INSERT INTO digest_runs (
@@ -151,9 +184,10 @@ func (s *Store) RecordDigestRun(ctx context.Context, run domain.DigestRun) error
 	return nil
 }
 
+// ListWaitingUsChats finds recent chats that are waiting for an employee reply.
 func (s *Store) ListWaitingUsChats(ctx context.Context, since time.Time, employeeIDs []int64, viewerID int64) ([]domain.WaitingUsChat, error) {
 	const q = `
-		SELECT DISTINCT ON (c.employee_id, c.peer_id)
+		SELECT DISTINCT ON (c.employee_id, c.peer_type, c.peer_id)
 			e.full_name,
 			c.title,
 			COALESCE(c.waiting_since_at, c.last_activity_at),
@@ -165,7 +199,7 @@ func (s *Store) ListWaitingUsChats(ctx context.Context, since time.Time, employe
 			AND COALESCE(c.waiting_since_at, c.last_activity_at) >= $1
 			AND (cardinality($2::bigint[]) = 0 OR c.employee_id = ANY($2::bigint[]))
 			AND c.viewer_employee_id = $3
-		ORDER BY c.employee_id, c.peer_id, c.updated_at DESC
+		ORDER BY c.employee_id, c.peer_type, c.peer_id, c.updated_at DESC
 	`
 
 	rows, err := s.pool.Query(ctx, q, since, employeeIDs, viewerID)
@@ -198,6 +232,7 @@ func (s *Store) ListWaitingUsChats(ctx context.Context, since time.Time, employe
 	return chats, nil
 }
 
+// ListActiveEmployees returns all active employees ordered by database ID.
 func (s *Store) ListActiveEmployees(ctx context.Context) ([]domain.Employee, error) {
 	const q = `
 		SELECT id, full_name, role, telegram_chat_id, folder_name, session_path, is_active, created_at, updated_at
@@ -214,22 +249,10 @@ func (s *Store) ListActiveEmployees(ctx context.Context) ([]domain.Employee, err
 
 	var list []domain.Employee
 	for rows.Next() {
-		var emp domain.Employee
-		var roleStr string
-		if err := rows.Scan(
-			&emp.ID,
-			&emp.FullName,
-			&roleStr,
-			&emp.TGChatID,
-			&emp.FolderName,
-			&emp.SessionPath,
-			&emp.IsActive,
-			&emp.CreatedAt,
-			&emp.UpdatedAt,
-		); err != nil {
+		emp, err := scanEmployee(rows)
+		if err != nil {
 			return nil, fmt.Errorf("scan employee: %w", err)
 		}
-		emp.Role = domain.Role(roleStr)
 		list = append(list, emp)
 	}
 
@@ -256,22 +279,10 @@ func (s *Store) ListActiveNonManagers(ctx context.Context) ([]domain.Employee, e
 
 	var list []domain.Employee
 	for rows.Next() {
-		var emp domain.Employee
-		var roleStr string
-		if err := rows.Scan(
-			&emp.ID,
-			&emp.FullName,
-			&roleStr,
-			&emp.TGChatID,
-			&emp.FolderName,
-			&emp.SessionPath,
-			&emp.IsActive,
-			&emp.CreatedAt,
-			&emp.UpdatedAt,
-		); err != nil {
+		emp, err := scanEmployee(rows)
+		if err != nil {
 			return nil, fmt.Errorf("scan non-manager employee: %w", err)
 		}
-		emp.Role = domain.Role(roleStr)
 		list = append(list, emp)
 	}
 
@@ -281,6 +292,7 @@ func (s *Store) ListActiveNonManagers(ctx context.Context) ([]domain.Employee, e
 	return list, nil
 }
 
+// GetActiveEmployeeByChatID finds an active employee by their Telegram chat ID.
 func (s *Store) GetActiveEmployeeByChatID(ctx context.Context, chatID int64) (*domain.Employee, error) {
 	const q = `
 		SELECT id, full_name, role, telegram_chat_id, folder_name, session_path, is_active, created_at, updated_at
@@ -288,29 +300,17 @@ func (s *Store) GetActiveEmployeeByChatID(ctx context.Context, chatID int64) (*d
 		WHERE is_active = TRUE AND telegram_chat_id = $1
 	`
 
-	var emp domain.Employee
-	var roleStr string
-	err := s.pool.QueryRow(ctx, q, chatID).Scan(
-		&emp.ID,
-		&emp.FullName,
-		&roleStr,
-		&emp.TGChatID,
-		&emp.FolderName,
-		&emp.SessionPath,
-		&emp.IsActive,
-		&emp.CreatedAt,
-		&emp.UpdatedAt,
-	)
+	emp, err := scanEmployee(s.pool.QueryRow(ctx, q, chatID))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, fmt.Errorf("get active employee by chat id %d: %w", chatID, err)
 	}
-	emp.Role = domain.Role(roleStr)
 	return &emp, nil
 }
 
+// ListManagers returns active managers with a registered Telegram chat ID.
 func (s *Store) ListManagers(ctx context.Context) ([]domain.Employee, error) {
 	const q = `
 		SELECT id, full_name, role, telegram_chat_id, folder_name, session_path, is_active, created_at, updated_at
@@ -327,22 +327,10 @@ func (s *Store) ListManagers(ctx context.Context) ([]domain.Employee, error) {
 
 	var managers []domain.Employee
 	for rows.Next() {
-		var emp domain.Employee
-		var roleStr string
-		if err := rows.Scan(
-			&emp.ID,
-			&emp.FullName,
-			&roleStr,
-			&emp.TGChatID,
-			&emp.FolderName,
-			&emp.SessionPath,
-			&emp.IsActive,
-			&emp.CreatedAt,
-			&emp.UpdatedAt,
-		); err != nil {
+		emp, err := scanEmployee(rows)
+		if err != nil {
 			return nil, fmt.Errorf("scan manager: %w", err)
 		}
-		emp.Role = domain.Role(roleStr)
 		managers = append(managers, emp)
 	}
 

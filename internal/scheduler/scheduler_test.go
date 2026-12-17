@@ -1,6 +1,11 @@
 package scheduler
 
 import (
+	"bytes"
+	"context"
+	"errors"
+	"log/slog"
+	"strings"
 	"testing"
 	"time"
 )
@@ -33,11 +38,27 @@ func TestNextRunWeekdaysOnly(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load Almaty timezone: %v", err)
 	}
-
 	saturday := time.Date(2026, time.December, 12, 10, 0, 0, 0, location)
 	got := NextRun(saturday, location, true)
 	want := time.Date(2026, time.December, 14, 9, 0, 0, 0, location)
 	if !got.Equal(want) {
 		t.Fatalf("NextRun weekday-only = %v, want %v", got, want)
+	}
+}
+
+// TestRunScheduledDigestLogsFailure verifies failed scheduled work is reported to the logger.
+func TestRunScheduledDigestLogsFailure(t *testing.T) {
+	var output bytes.Buffer
+	previousLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&output, nil)))
+	defer slog.SetDefault(previousLogger)
+
+	runScheduledDigest(context.Background(), func(context.Context) error {
+		return errors.New("database unavailable")
+	})
+
+	if !strings.Contains(output.String(), "scheduled manager digest failed") ||
+		!strings.Contains(output.String(), "database unavailable") {
+		t.Fatalf("scheduled digest failure was not logged: %q", output.String())
 	}
 }

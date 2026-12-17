@@ -13,6 +13,7 @@ import (
 	"github.com/tihomir-chobanov/tg-client-digest/internal/domain"
 )
 
+// TestLogCommandOperationDurationIncludesCommandAndResultCount checks command timing log fields.
 func TestLogCommandOperationDurationIncludesCommandAndResultCount(t *testing.T) {
 	var output bytes.Buffer
 	previousLogger := slog.Default()
@@ -42,6 +43,7 @@ func TestLogCommandOperationDurationIncludesCommandAndResultCount(t *testing.T) 
 	}
 }
 
+// TestRunDigestsParallelUsesBoundedWorkersAndKeepsOrder checks concurrency limits and result ordering.
 func TestRunDigestsParallelUsesBoundedWorkersAndKeepsOrder(t *testing.T) {
 	employees := []domain.Employee{
 		{ID: 1}, {ID: 2}, {ID: 3}, {ID: 4}, {ID: 5},
@@ -119,6 +121,7 @@ func TestReserveDigestRunsPreventsConcurrentRuns(t *testing.T) {
 	}
 }
 
+// TestTelegramFullName verifies display-name construction and username fallback.
 func TestTelegramFullName(t *testing.T) {
 	tests := []struct {
 		user *botapi.User
@@ -175,6 +178,7 @@ func TestFormatEmployeesList(t *testing.T) {
 	}
 }
 
+// TestFormatWaitingUsChats verifies waiting-chat labels, duration, and empty results.
 func TestFormatWaitingUsChats(t *testing.T) {
 	now := time.Date(2026, 12, 15, 14, 0, 0, 0, time.UTC)
 	chats := []domain.WaitingUsChat{{

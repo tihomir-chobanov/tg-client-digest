@@ -13,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/tihomir-chobanov/tg-client-digest/internal/domain"
+	"github.com/tihomir-chobanov/tg-client-digest/internal/httpx"
 )
 
 const (
@@ -26,6 +27,7 @@ type TelegramBot struct {
 	httpClient *http.Client
 }
 
+// NewTelegramBot creates a Telegram notifier configured with the supplied bot token.
 func NewTelegramBot(token string) *TelegramBot {
 	return &TelegramBot{
 		baseURL: defaultTelegramAPIBase,
@@ -48,6 +50,7 @@ type sendMessageResponse struct {
 	Description string `json:"description,omitempty"`
 }
 
+// SendReport formats and sends one employee digest to a Telegram chat.
 func (b *TelegramBot) SendReport(ctx context.Context, chatID int64, report domain.DigestReport) error {
 	if chatID == 0 {
 		return fmt.Errorf("telegram notifier: target chat_id is 0")
@@ -62,6 +65,7 @@ func (b *TelegramBot) SendReport(ctx context.Context, chatID int64, report domai
 	return nil
 }
 
+// sendHTML sends one HTML-formatted message through the Telegram Bot API.
 func (b *TelegramBot) sendHTML(ctx context.Context, chatID int64, text string) error {
 	bodyBytes, err := json.Marshal(sendMessageRequest{
 		ChatID:                chatID,
@@ -82,7 +86,7 @@ func (b *TelegramBot) sendHTML(ctx context.Context, chatID int64, text string) e
 
 	resp, err := b.httpClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("execute http request: %w", err)
+		return fmt.Errorf("execute http request: %w", httpx.WithoutURL(err))
 	}
 	defer resp.Body.Close()
 
@@ -102,6 +106,7 @@ func (b *TelegramBot) sendHTML(ctx context.Context, chatID int64, text string) e
 	return nil
 }
 
+// formatReportChunks formats an employee report and splits it into Telegram-sized messages.
 func formatReportChunks(report domain.DigestReport, maxLen int) []string {
 	var header strings.Builder
 	fmt.Fprintf(
@@ -144,27 +149,10 @@ func formatReportChunks(report domain.DigestReport, maxLen int) []string {
 		blocks = append(blocks, itemBuf.String())
 	}
 
-	var chunks []string
-	current := header.String()
-
-	for _, block := range blocks {
-		candidate := current + "\n\n" + block
-		if utf8.RuneCountInString(candidate) <= maxLen {
-			current = candidate
-			continue
-		}
-
-		chunks = append(chunks, current)
-		current = block
-	}
-
-	if strings.TrimSpace(current) != "" {
-		chunks = append(chunks, current)
-	}
-
-	return chunks
+	return chunkBlocks(header.String(), blocks, maxLen)
 }
 
+// stageLabelRu returns the Russian display label for a digest stage.
 func stageLabelRu(stage domain.Stage) string {
 	switch stage {
 	case domain.StageNew:
@@ -184,6 +172,7 @@ func stageLabelRu(stage domain.Stage) string {
 	}
 }
 
+// SendManagerDigest formats and sends a consolidated digest to a manager.
 func (b *TelegramBot) SendManagerDigest(ctx context.Context, chatID int64, reports []domain.DigestReport) error {
 	if chatID == 0 {
 		return fmt.Errorf("telegram notifier: target manager chat_id is 0")
@@ -198,6 +187,7 @@ func (b *TelegramBot) SendManagerDigest(ctx context.Context, chatID int64, repor
 	return nil
 }
 
+// hasManagerReportError reports whether any employee report contains an error.
 func hasManagerReportError(reports []domain.DigestReport) bool {
 	for _, r := range reports {
 		if strings.TrimSpace(r.Run.ErrorMessage) != "" {
@@ -207,6 +197,7 @@ func hasManagerReportError(reports []domain.DigestReport) bool {
 	return false
 }
 
+// formatManagerChunks formats consolidated employee reports into Telegram-sized messages.
 func formatManagerChunks(reports []domain.DigestReport, maxLen int) []string {
 	var totalChats, totalNew int
 	for _, r := range reports {
@@ -270,7 +261,12 @@ func formatManagerChunks(reports []domain.DigestReport, maxLen int) []string {
 		blocks = append(blocks, b.String())
 	}
 
-	var chunks []string
+	return chunkBlocks(header, blocks, maxLen)
+}
+
+// chunkBlocks combines report blocks without exceeding the Telegram message limit.
+func chunkBlocks(header string, blocks []string, maxLen int) []string {
+	chunks := make([]string, 0, len(blocks))
 	current := header
 	for _, block := range blocks {
 		candidate := current + "\n\n" + block

@@ -21,6 +21,7 @@ import (
 	"github.com/tihomir-chobanov/tg-client-digest/internal/summarizer"
 )
 
+// main loads configuration, wires application services, and runs the Telegram bot.
 func main() {
 	cfg, err := config.Load()
 	if err != nil {
@@ -58,8 +59,10 @@ func main() {
 			cfg.LLMBaseURL,
 			cfg.LLMAPIKey,
 			cfg.LLMModel,
-			cfg.LLMMaxTokens,
-			cfg.LLMRetryDelayMs,
+			summarizer.Options{
+				MaxTokens:  cfg.LLMMaxTokens,
+				RetryDelay: time.Duration(cfg.LLMRetryDelayMs) * time.Millisecond,
+			},
 		)
 	}
 	digestSender := notifier.NewTelegramBot(cfg.TGBotToken)
@@ -99,7 +102,7 @@ func main() {
 					if manager.TGChatID == nil || *manager.TGChatID == 0 {
 						continue
 					}
-					sendCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+					sendCtx, cancel := context.WithTimeout(runCtx, 2*time.Minute)
 					sendErr := digestSender.SendManagerDigest(sendCtx, *manager.TGChatID, reports)
 					cancel()
 					if sendErr != nil {

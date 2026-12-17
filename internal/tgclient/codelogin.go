@@ -81,6 +81,7 @@ func LoginWithCode(ctx context.Context, apiID int, apiHash, sessionPath, phone s
 	return validateLoginResult(ctx, userID)
 }
 
+// validateLoginResult rejects an incomplete login while preserving context cancellation errors.
 func validateLoginResult(ctx context.Context, userID int64) (int64, error) {
 	if userID <= 0 {
 		if ctxErr := ctx.Err(); ctxErr != nil {
@@ -91,6 +92,7 @@ func validateLoginResult(ctx context.Context, userID int64) (int64, error) {
 	return userID, nil
 }
 
+// submitPassword prompts for and verifies the account's 2FA password with bounded retries.
 func submitPassword(ctx context.Context, client *telegram.Client, ask func(context.Context, bool) (string, error)) error {
 	for attempt := 0; attempt < maxPasswordAttempts; attempt++ {
 		pwd, err := ask(ctx, attempt > 0)

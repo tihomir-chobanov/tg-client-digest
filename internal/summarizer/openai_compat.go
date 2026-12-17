@@ -23,18 +23,18 @@ type Client struct {
 	httpClient *http.Client
 }
 
-func NewOpenAICompat(baseURL, apiKey, model string, settings ...int) *Client {
-	maxTokens := 300
-	retryDelay := 15 * time.Second
-	if len(settings) > 0 && settings[0] > 0 {
-		maxTokens = settings[0]
-	}
-	if len(settings) > 1 && settings[1] > 0 {
-		retryDelay = time.Duration(settings[1]) * time.Millisecond
-	}
+type Options struct {
+	MaxTokens  int
+	RetryDelay time.Duration
+}
+
+// NewOpenAICompat creates a client for an OpenAI-compatible chat completions API.
+func NewOpenAICompat(baseURL, apiKey, model string, opts Options) *Client {
+	maxTokens := opts.MaxTokens
 	if maxTokens <= 0 {
 		maxTokens = 300
 	}
+	retryDelay := opts.RetryDelay
 	if retryDelay <= 0 {
 		retryDelay = 15 * time.Second
 	}
@@ -103,6 +103,7 @@ const systemPrompt = `Ты — аналитик клиентских переп�
   "summary": "Краткое резюме переписки на русском языке."
 }`
 
+// SummarizeChat requests a structured summary and stage for the supplied chat messages.
 func (c *Client) SummarizeChat(
 	ctx context.Context,
 	chat domain.FolderChat,
@@ -178,6 +179,7 @@ func (c *Client) SummarizeChat(
 	return parsed, nil
 }
 
+// buildUserPrompt formats chat metadata, previous context, and new messages for the model.
 func buildUserPrompt(chat domain.FolderChat, prev *domain.ChatState, messages []domain.Message) string {
 	var b strings.Builder
 
@@ -207,6 +209,7 @@ func buildUserPrompt(chat domain.FolderChat, prev *domain.ChatState, messages []
 	return b.String()
 }
 
+// cleanJSONFence removes optional Markdown code fences around a model's JSON response.
 func cleanJSONFence(s string) string {
 	s = strings.TrimSpace(s)
 	s = strings.TrimPrefix(s, "```json")
@@ -215,6 +218,7 @@ func cleanJSONFence(s string) string {
 	return strings.TrimSpace(s)
 }
 
+// normalizeStage validates a model-provided stage and falls back to prior state or new.
 func normalizeStage(stage domain.Stage, prev *domain.ChatState) domain.Stage {
 	switch domain.Stage(strings.ToLower(strings.TrimSpace(string(stage)))) {
 	case domain.StageNew:
@@ -307,6 +311,7 @@ func (c *Client) postWithRetry(ctx context.Context, payload []byte) ([]byte, err
 	return nil, lastErr
 }
 
+// post sends one chat-completions request and returns its body and retry metadata.
 func (c *Client) post(ctx context.Context, payload []byte) ([]byte, int, time.Duration, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/chat/completions", bytes.NewReader(payload))
 	if err != nil {
@@ -328,6 +333,7 @@ func (c *Client) post(ctx context.Context, payload []byte) ([]byte, int, time.Du
 	return raw, resp.StatusCode, parseRetryAfter(resp.Header.Get("Retry-After")), nil
 }
 
+// parseRetryAfter converts a Retry-After header into a delay.
 func parseRetryAfter(val string) time.Duration {
 	val = strings.TrimSpace(val)
 	if val == "" {
@@ -344,6 +350,7 @@ func parseRetryAfter(val string) time.Duration {
 	return 0
 }
 
+// isDailyQuotaExhausted detects provider error text indicating a daily quota limit.
 func isDailyQuotaExhausted(body string) bool {
 	lower := strings.ToLower(body)
 	return strings.Contains(lower, "requests per day") ||
@@ -355,6 +362,7 @@ func isDailyQuotaExhausted(body string) bool {
 		strings.Contains(lower, "credit_balance_exhausted")
 }
 
+// isRetryableStatus reports whether an HTTP status is treated as transient.
 func isRetryableStatus(code int) bool {
 	switch code {
 	case http.StatusTooManyRequests, http.StatusInternalServerError, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
@@ -363,6 +371,7 @@ func isRetryableStatus(code int) bool {
 	return false
 }
 
+// truncate limits a string to n Unicode characters and appends an ellipsis when shortened.
 func truncate(s string, n int) string {
 	r := []rune(s)
 	if len(r) <= n {

@@ -24,8 +24,12 @@ type ChatPreview struct {
 	Messages []string
 }
 
+type peerKey struct {
+	peerType domain.PeerType
+	id       int64
+}
+
 type peerEntry struct {
-	peerType   domain.PeerType
 	accessHash int64
 }
 
@@ -36,16 +40,17 @@ type Client struct {
 	sessionPath string
 
 	mu    sync.RWMutex
-	peers map[int64]peerEntry
+	peers map[peerKey]peerEntry
 }
 
+// New creates an MTProto client configuration for one Telegram account.
 func New(apiID int, apiHash, phone, sessionPath string) *Client {
 	return &Client{
 		apiID:       apiID,
 		apiHash:     apiHash,
 		phone:       phone,
 		sessionPath: sessionPath,
-		peers:       make(map[int64]peerEntry),
+		peers:       make(map[peerKey]peerEntry),
 	}
 }
 
@@ -69,18 +74,19 @@ func (c *Client) withAuth(ctx context.Context, fn func(ctx context.Context, api 
 	})
 }
 
+// cachePeer stores the access hash needed to address a Telegram peer.
 func (c *Client) cachePeer(peerType domain.PeerType, id, accessHash int64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.peers == nil {
-		c.peers = make(map[int64]peerEntry)
+		c.peers = make(map[peerKey]peerEntry)
 	}
-	c.peers[id] = peerEntry{
-		peerType:   peerType,
+	c.peers[peerKey{peerType: peerType, id: id}] = peerEntry{
 		accessHash: accessHash,
 	}
 }
 
+// getHistoryWithFloodRetry fetches chat history and honors Telegram flood-wait delays.
 func (c *Client) getHistoryWithFloodRetry(
 	ctx context.Context,
 	api *tg.Client,
@@ -115,6 +121,7 @@ func (c *Client) getHistoryWithFloodRetry(
 	return nil, lastErr
 }
 
+// resolveInputPeer builds a Telegram input peer using the cached access hash when required.
 func (c *Client) resolveInputPeer(chat domain.FolderChat) (tg.InputPeerClass, error) {
 	switch chat.PeerType {
 	case domain.PeerTypeChat:
@@ -122,7 +129,7 @@ func (c *Client) resolveInputPeer(chat domain.FolderChat) (tg.InputPeerClass, er
 
 	case domain.PeerTypeUser:
 		c.mu.RLock()
-		entry, ok := c.peers[chat.PeerID]
+		entry, ok := c.peers[peerKey{peerType: domain.PeerTypeUser, id: chat.PeerID}]
 		c.mu.RUnlock()
 		if !ok || entry.accessHash == 0 {
 			return nil, fmt.Errorf("missing access_hash for user %d", chat.PeerID)
@@ -134,7 +141,7 @@ func (c *Client) resolveInputPeer(chat domain.FolderChat) (tg.InputPeerClass, er
 
 	case domain.PeerTypeChannel:
 		c.mu.RLock()
-		entry, ok := c.peers[chat.PeerID]
+		entry, ok := c.peers[peerKey{peerType: domain.PeerTypeChannel, id: chat.PeerID}]
 		c.mu.RUnlock()
 		if !ok || entry.accessHash == 0 {
 			return nil, fmt.Errorf("missing access_hash for channel %d", chat.PeerID)
@@ -224,7 +231,7 @@ func (c *Client) FetchFolderActivity(
 			)
 			if chat.PeerType == domain.PeerTypeUser {
 				c.mu.RLock()
-				entry, ok := c.peers[chat.PeerID]
+				entry, ok := c.peers[peerKey{peerType: domain.PeerTypeUser, id: chat.PeerID}]
 				c.mu.RUnlock()
 				if !ok || entry.accessHash == 0 {
 					slog.WarnContext(
@@ -283,6 +290,7 @@ func (c *Client) FetchFolderActivity(
 	return results, nil
 }
 
+// listFolderChatsWithAPI resolves the folder's chats and caches their peer access hashes.
 func (c *Client) listFolderChatsWithAPI(
 	ctx context.Context,
 	api *tg.Client,
@@ -416,6 +424,7 @@ func (c *Client) listFolderChatsWithAPI(
 	return chatsOut, nil
 }
 
+// resolveMissingBasicChatTitles fetches titles for basic groups omitted from dialog results.
 func (c *Client) resolveMissingBasicChatTitles(
 	ctx context.Context,
 	api *tg.Client,
@@ -459,6 +468,7 @@ func (c *Client) resolveMissingBasicChatTitles(
 	return nil
 }
 
+// fetchNewMessagesWithAPI retrieves messages newer than the saved message ID for one chat.
 func (c *Client) fetchNewMessagesWithAPI(
 	ctx context.Context,
 	api *tg.Client,
@@ -468,7 +478,7 @@ func (c *Client) fetchNewMessagesWithAPI(
 ) ([]domain.Message, error) {
 	if chat.PeerType == domain.PeerTypeUser {
 		c.mu.RLock()
-		entry, ok := c.peers[chat.PeerID]
+		entry, ok := c.peers[peerKey{peerType: domain.PeerTypeUser, id: chat.PeerID}]
 		c.mu.RUnlock()
 		if !ok || entry.accessHash == 0 {
 			users, err := api.UsersGetUsers(ctx, []tg.InputUserClass{
@@ -564,6 +574,7 @@ func (c *Client) fetchNewMessagesWithAPI(
 	return result, nil
 }
 
+// toDomainFolderChat converts a Telegram peer into the application's chat representation.
 func toDomainFolderChat(
 	peer tg.InputPeerClass,
 	users map[int64]*tg.User,
@@ -621,6 +632,7 @@ func toDomainFolderChat(
 	}
 }
 
+// normalizeFolderName compares folder names while ignoring spacing and common Cyrillic lookalikes.
 func normalizeFolderName(name string) string {
 	var b strings.Builder
 	b.Grow(len(name))

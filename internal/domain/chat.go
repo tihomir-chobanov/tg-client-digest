@@ -74,6 +74,7 @@ type ChatSummaryResult struct {
 // BatchChatReader is an optional port for reading a folder and its new messages
 // within a single underlying session for a given employee.
 type BatchChatReader interface {
+	// FetchFolderActivity reads folder chats and their new messages in one session.
 	FetchFolderActivity(
 		ctx context.Context,
 		folderName string,

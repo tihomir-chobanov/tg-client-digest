@@ -14,6 +14,7 @@ import (
 	"github.com/tihomir-chobanov/tg-client-digest/internal/tgclient"
 )
 
+// main authenticates a Telegram account and saves its MTProto session.
 func main() {
 	phone := flag.String("phone", "", "Telegram phone number in international format, e.g. +77001234567")
 	sessionFile := flag.String("session", "sessions/emp_2.json", "path to output session file")

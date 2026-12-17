@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"context"
+	"log/slog"
 	"time"
 )
 
@@ -10,9 +11,7 @@ const (
 	DefaultMinute = 0
 )
 
-// WeekdaysOnly controls the manager-report schedule.
-// Set to false for testing every day, including Saturday and Sunday.
-// Set to true after the 2026-12-13 test to run Monday through Friday only.
+// WeekdaysOnly controls whether scheduled manager reports skip weekends.
 const WeekdaysOnly = true
 
 // NextRun returns the next 09:00 local-time run.
@@ -65,8 +64,13 @@ func Run(ctx context.Context, location *time.Location, weekdaysOnly bool, runDig
 			return ctx.Err()
 		}
 		// Keep the scheduler alive after a failed delivery or digest run.
-		// A failure is handled/logged by the caller; the next run is scheduled
-		// by continuing the loop below.
-		_ = runDigest(ctx)
+		runScheduledDigest(ctx, runDigest)
+	}
+}
+
+// runScheduledDigest logs a scheduled digest error without stopping future runs.
+func runScheduledDigest(ctx context.Context, runDigest func(context.Context) error) {
+	if err := runDigest(ctx); err != nil {
+		slog.ErrorContext(ctx, "scheduled manager digest failed", "error", err)
 	}
 }

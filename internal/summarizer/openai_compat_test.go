@@ -8,8 +8,12 @@ import (
 	"github.com/tihomir-chobanov/tg-client-digest/internal/domain"
 )
 
+// TestOpenAICompatRequestUsesMaxTokens verifies the configured token limit is serialized.
 func TestOpenAICompatRequestUsesMaxTokens(t *testing.T) {
-	client := NewOpenAICompat("https://example.com", "key", "model", 240, 500)
+	client := NewOpenAICompat("https://example.com", "key", "model", Options{
+		MaxTokens:  240,
+		RetryDelay: 500 * time.Millisecond,
+	})
 	payload, err := json.Marshal(chatCompletionRequest{
 		Model:     client.model,
 		MaxTokens: client.maxTokens,
@@ -27,6 +31,7 @@ func TestOpenAICompatRequestUsesMaxTokens(t *testing.T) {
 	}
 }
 
+// TestParseRetryAfter verifies numeric and empty retry-delay headers.
 func TestParseRetryAfter(t *testing.T) {
 	if got := parseRetryAfter("5"); got != 5*time.Second {
 		t.Fatalf("parseRetryAfter(5) = %v, want 5s", got)
