@@ -113,6 +113,20 @@ func (s *Store) UpsertChatState(ctx context.Context, state domain.ChatState) err
 	return nil
 }
 
+func (s *Store) UpdateChatTitle(ctx context.Context, viewerEmployeeID, employeeID, peerID int64, title string) error {
+	const q = `
+		UPDATE client_chats
+		SET title = $1, updated_at = NOW()
+		WHERE viewer_employee_id = $2
+			AND employee_id = $3
+			AND peer_id = $4
+	`
+	if _, err := s.pool.Exec(ctx, q, title, viewerEmployeeID, employeeID, peerID); err != nil {
+		return fmt.Errorf("update chat title (employee=%d, peer=%d): %w", employeeID, peerID, err)
+	}
+	return nil
+}
+
 func (s *Store) RecordDigestRun(ctx context.Context, run domain.DigestRun) error {
 	const q = `
 		INSERT INTO digest_runs (

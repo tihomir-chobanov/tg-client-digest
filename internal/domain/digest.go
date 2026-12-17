@@ -47,6 +47,7 @@ type ChatReader interface {
 type StateRepository interface {
 	GetChatState(ctx context.Context, viewerEmployeeID, employeeID, peerID int64) (*ChatState, error)
 	UpsertChatState(ctx context.Context, state ChatState) error
+	UpdateChatTitle(ctx context.Context, viewerEmployeeID, employeeID, peerID int64, title string) error
 	RecordDigestRun(ctx context.Context, run DigestRun) error
 }
 

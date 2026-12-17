@@ -51,11 +51,13 @@ func (r *testBatchReader) FetchNewMessages(
 }
 
 type testStateRepo struct {
-	states     map[string]*domain.ChatState
-	upserts    []domain.ChatState
-	digestRuns []domain.DigestRun
-	getErr     error
-	upsertErr  error
+	states         map[string]*domain.ChatState
+	upserts        []domain.ChatState
+	titleUpdates   []domain.ChatState
+	digestRuns     []domain.DigestRun
+	getErr         error
+	upsertErr      error
+	updateTitleErr error
 }
 
 func stateKey(viewerEmployeeID, employeeID, peerID int64) string {
@@ -79,6 +81,18 @@ func (r *testStateRepo) UpsertChatState(ctx context.Context, state domain.ChatSt
 	}
 	r.upserts = append(r.upserts, state)
 	r.states[stateKey(state.ViewerEmployeeID, state.EmployeeID, state.PeerID)] = &state
+	return nil
+}
+
+func (r *testStateRepo) UpdateChatTitle(ctx context.Context, viewerEmployeeID, employeeID, peerID int64, title string) error {
+	if r.updateTitleErr != nil {
+		return r.updateTitleErr
+	}
+	key := stateKey(viewerEmployeeID, employeeID, peerID)
+	state := *r.states[key]
+	state.Title = title
+	r.states[key] = &state
+	r.titleUpdates = append(r.titleUpdates, state)
 	return nil
 }
 
@@ -177,6 +191,74 @@ func TestEmptyBatchSkipsSummarizer(t *testing.T) {
 	}
 	if report.Run.ChatsChecked != 1 {
 		t.Fatalf("ChatsChecked = %d, want 1", report.Run.ChatsChecked)
+	}
+}
+
+func TestEmptyBatchRefreshesResolvedTitle(t *testing.T) {
+	chat := domain.FolderChat{
+		PeerID:        201,
+		PeerType:      domain.PeerTypeChat,
+		Title:         "Support Group",
+		TitleResolved: true,
+	}
+	repo := &testStateRepo{states: make(map[string]*domain.ChatState)}
+	key := stateKey(10, 10, chat.PeerID)
+	repo.states[key] = &domain.ChatState{
+		ViewerEmployeeID: 10,
+		EmployeeID:       10,
+		PeerID:           chat.PeerID,
+		PeerType:         domain.PeerTypeChat,
+		Title:            "Chat 201",
+		LastMsgID:        77,
+		Stage:            domain.StageWaitingUs,
+	}
+	reader := &testBatchReader{chat: chat}
+	service := NewService(reader, repo, nil, Options{FolderName: "Clients"})
+
+	report, err := service.RunFor(context.Background(), 10, 10)
+	if err != nil {
+		t.Fatalf("RunFor: %v", err)
+	}
+	if got := repo.states[key].Title; got != chat.Title {
+		t.Fatalf("stored title = %q, want %q", got, chat.Title)
+	}
+	if len(repo.titleUpdates) != 1 {
+		t.Fatalf("title update count = %d, want 1", len(repo.titleUpdates))
+	}
+	if got := repo.states[key].LastMsgID; got != 77 {
+		t.Fatalf("last message ID = %d, want unchanged cursor 77", got)
+	}
+	if report.Run.Status != domain.RunStatusSuccess {
+		t.Fatalf("run status = %q, want success", report.Run.Status)
+	}
+}
+
+func TestEmptyBatchDoesNotReplaceTitleWithFallback(t *testing.T) {
+	chat := domain.FolderChat{
+		PeerID:        202,
+		PeerType:      domain.PeerTypeChat,
+		Title:         "Chat 202",
+		TitleResolved: false,
+	}
+	repo := &testStateRepo{states: make(map[string]*domain.ChatState)}
+	key := stateKey(10, 10, chat.PeerID)
+	repo.states[key] = &domain.ChatState{
+		ViewerEmployeeID: 10,
+		EmployeeID:       10,
+		PeerID:           chat.PeerID,
+		PeerType:         domain.PeerTypeChat,
+		Title:            "Known Group",
+	}
+	service := NewService(&testBatchReader{chat: chat}, repo, nil, Options{FolderName: "Clients"})
+
+	if _, err := service.RunFor(context.Background(), 10, 10); err != nil {
+		t.Fatalf("RunFor: %v", err)
+	}
+	if got := repo.states[key].Title; got != "Known Group" {
+		t.Fatalf("stored title = %q, want existing title to remain", got)
+	}
+	if len(repo.titleUpdates) != 0 {
+		t.Fatalf("title update count = %d, want 0", len(repo.titleUpdates))
 	}
 }
 

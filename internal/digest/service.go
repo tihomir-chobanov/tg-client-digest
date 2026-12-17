@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sort"
 	"sync"
 	"time"
@@ -143,12 +144,30 @@ func (s *Service) collectBatches(
 		report.Run.ChatsChecked = len(rawBatches)
 		batches := make([]fetchedChatBatch, 0, len(rawBatches))
 		for _, item := range rawBatches {
+			prevState := prevStatesByPeer[item.Chat.PeerID]
 			if len(item.Messages) == 0 {
+				if prevState != nil && item.Chat.TitleResolved && prevState.Title != item.Chat.Title {
+					if err := s.repo.UpdateChatTitle(ctx, viewerEmployeeID, employeeID, item.Chat.PeerID, item.Chat.Title); err != nil {
+						report.Run.Status = domain.RunStatusPartialError
+						titleErr := fmt.Sprintf("update chat title %d (%s): %v", item.Chat.PeerID, item.Chat.Title, err)
+						slog.ErrorContext(ctx, "failed to update resolved chat title",
+							"employee_id", employeeID,
+							"viewer_employee_id", viewerEmployeeID,
+							"peer_id", item.Chat.PeerID,
+							"title", item.Chat.Title,
+							"error", err,
+						)
+						if report.Run.ErrorMessage != "" {
+							report.Run.ErrorMessage += "; "
+						}
+						report.Run.ErrorMessage += titleErr
+					}
+				}
 				continue
 			}
 			batches = append(batches, fetchedChatBatch{
 				chat:      item.Chat,
-				prevState: prevStatesByPeer[item.Chat.PeerID],
+				prevState: prevState,
 				msgs:      item.Messages,
 			})
 		}

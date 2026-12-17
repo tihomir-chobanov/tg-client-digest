@@ -354,6 +354,12 @@ func (c *Client) listFolderChatsWithAPI(
 			c.cachePeer(domain.PeerTypeChannel, v.ID, v.AccessHash)
 		}
 	}
+	if err := c.resolveMissingBasicChatTitles(ctx, api, targetFilter.IncludePeers, chatsByID); err != nil {
+		slog.WarnContext(ctx, "failed to resolve some Telegram group titles",
+			"folder_name", folderName,
+			"error", err,
+		)
+	}
 
 	// Latest message id per dialog, used to skip history requests for chats with nothing new.
 	topByKey := make(map[string]int, len(dialogsRes.Dialogs))
@@ -408,6 +414,49 @@ func (c *Client) listFolderChatsWithAPI(
 	)
 
 	return chatsOut, nil
+}
+
+func (c *Client) resolveMissingBasicChatTitles(
+	ctx context.Context,
+	api *tg.Client,
+	peers []tg.InputPeerClass,
+	chatsByID map[int64]string,
+) error {
+	const batchSize = 100
+	ids := make([]int64, 0)
+	seen := make(map[int64]struct{})
+	for _, peer := range peers {
+		group, ok := peer.(*tg.InputPeerChat)
+		if !ok || strings.TrimSpace(chatsByID[group.ChatID]) != "" {
+			continue
+		}
+		if _, exists := seen[group.ChatID]; exists {
+			continue
+		}
+		seen[group.ChatID] = struct{}{}
+		ids = append(ids, group.ChatID)
+	}
+
+	for start := 0; start < len(ids); start += batchSize {
+		end := min(start+batchSize, len(ids))
+		result, err := api.MessagesGetChats(ctx, ids[start:end])
+		if err != nil {
+			return fmt.Errorf("get missing group titles: %w", err)
+		}
+		for _, chat := range result.GetChats() {
+			switch value := chat.(type) {
+			case *tg.Chat:
+				if title := strings.TrimSpace(value.Title); title != "" {
+					chatsByID[value.ID] = value.Title
+				}
+			case *tg.ChatForbidden:
+				if title := strings.TrimSpace(value.Title); title != "" {
+					chatsByID[value.ID] = value.Title
+				}
+			}
+		}
+	}
+	return nil
 }
 
 func (c *Client) fetchNewMessagesWithAPI(
@@ -523,40 +572,48 @@ func toDomainFolderChat(
 	switch p := peer.(type) {
 	case *tg.InputPeerUser:
 		title := fmt.Sprintf("User %d", p.UserID)
+		titleResolved := false
 		if u, ok := users[p.UserID]; ok {
 			full := strings.TrimSpace(u.FirstName + " " + u.LastName)
 			if full != "" {
 				title = full
+				titleResolved = true
 			} else if u.Username != "" {
 				title = "@" + u.Username
+				titleResolved = true
 			}
 		}
 		return domain.FolderChat{
-			PeerID:   p.UserID,
-			PeerType: domain.PeerTypeUser,
-			Title:    title,
+			PeerID:        p.UserID,
+			PeerType:      domain.PeerTypeUser,
+			Title:         title,
+			TitleResolved: titleResolved,
 		}, true
 
 	case *tg.InputPeerChat:
 		title := chats[p.ChatID]
+		titleResolved := strings.TrimSpace(title) != ""
 		if title == "" {
 			title = fmt.Sprintf("Chat %d", p.ChatID)
 		}
 		return domain.FolderChat{
-			PeerID:   p.ChatID,
-			PeerType: domain.PeerTypeChat,
-			Title:    title,
+			PeerID:        p.ChatID,
+			PeerType:      domain.PeerTypeChat,
+			Title:         title,
+			TitleResolved: titleResolved,
 		}, true
 
 	case *tg.InputPeerChannel:
 		title := chats[p.ChannelID]
+		titleResolved := strings.TrimSpace(title) != ""
 		if title == "" {
 			title = fmt.Sprintf("Channel %d", p.ChannelID)
 		}
 		return domain.FolderChat{
-			PeerID:   p.ChannelID,
-			PeerType: domain.PeerTypeChannel,
-			Title:    title,
+			PeerID:        p.ChannelID,
+			PeerType:      domain.PeerTypeChannel,
+			Title:         title,
+			TitleResolved: titleResolved,
 		}, true
 
 	default:

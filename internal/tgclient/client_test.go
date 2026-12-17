@@ -54,7 +54,12 @@ func TestToDomainFolderChat(t *testing.T) {
 	}
 
 	groupChat, ok := toDomainFolderChat(&tg.InputPeerChat{ChatID: 77}, users, chats)
-	if !ok || groupChat.PeerID != 77 || groupChat.Title != "Support Group" || groupChat.PeerType != domain.PeerTypeChat {
+	if !ok || groupChat.PeerID != 77 || groupChat.Title != "Support Group" || groupChat.PeerType != domain.PeerTypeChat || !groupChat.TitleResolved {
 		t.Fatalf("group chat conversion: %+v, ok=%v", groupChat, ok)
+	}
+
+	fallbackChat, ok := toDomainFolderChat(&tg.InputPeerChat{ChatID: 78}, users, chats)
+	if !ok || fallbackChat.Title != "Chat 78" || fallbackChat.TitleResolved {
+		t.Fatalf("fallback group chat conversion: %+v, ok=%v", fallbackChat, ok)
 	}
 }
