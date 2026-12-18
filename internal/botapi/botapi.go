@@ -175,6 +175,41 @@ func (c *Client) EditMessageText(ctx context.Context, chatID int64, messageID in
 	}, nil)
 }
 
+// BotCommand is one entry of the bot's command menu.
+type BotCommand struct {
+	Command     string `json:"command"`
+	Description string `json:"description"`
+}
+
+// BotCommandScopeDefault applies a command menu to every chat without a narrower scope.
+type BotCommandScopeDefault struct {
+	Type string `json:"type"`
+}
+
+// BotCommandScopeChat applies a command menu to one chat.
+type BotCommandScopeChat struct {
+	Type   string `json:"type"`
+	ChatID int64  `json:"chat_id"`
+}
+
+// ScopeDefault returns the default command scope.
+func ScopeDefault() BotCommandScopeDefault {
+	return BotCommandScopeDefault{Type: "default"}
+}
+
+// ScopeChat returns the command scope for a single chat.
+func ScopeChat(chatID int64) BotCommandScopeChat {
+	return BotCommandScopeChat{Type: "chat", ChatID: chatID}
+}
+
+// SetMyCommands replaces the command menu shown for the given scope.
+func (c *Client) SetMyCommands(ctx context.Context, commands []BotCommand, scope any) error {
+	return c.call(ctx, "setMyCommands", map[string]any{
+		"commands": commands,
+		"scope":    scope,
+	}, nil)
+}
+
 // DeleteMessage removes a message from a Telegram chat.
 func (c *Client) DeleteMessage(ctx context.Context, chatID int64, messageID int) error {
 	return c.call(ctx, "deleteMessage", map[string]any{

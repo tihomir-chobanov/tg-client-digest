@@ -120,6 +120,7 @@ func (s *Service) Run(ctx context.Context) error {
 	}
 	s.username = me.Username
 	log.Printf("onboarding bot @%s started", me.Username)
+	go s.syncCommandMenus(ctx)
 
 	offset := 0
 	for ctx.Err() == nil {
@@ -180,12 +181,12 @@ func (s *Service) handleMessage(ctx context.Context, m botapi.Message) {
 	switch cmd {
 	case "/invite":
 		s.handleInvite(ctx, chatID, args)
-	case "/check":
-		s.handleCheck(ctx, chatID)
+	case "/no_reply":
+		s.handleNoReply(ctx, chatID)
 	case "/employees":
 		s.handleEmployees(ctx, chatID)
-	case "/go":
-		s.handleDigest(ctx, chatID)
+	case "/report":
+		s.handleReport(ctx, chatID)
 	case "/help":
 		s.handleHelp(ctx, chatID)
 	case "/start":

@@ -105,7 +105,7 @@ func formatEmployeesList(employees []domain.Employee) string {
 // formatWaitingUsChats renders waiting-for-reply chats sorted by oldest wait first.
 func formatWaitingUsChats(chats []domain.WaitingUsChat, now time.Time) string {
 	if len(chats) == 0 {
-		return "✅ <b>waiting_us за последние 2 дня:</b> нет чатов, ожидающих ответ с нашей стороны."
+		return "✅ <b>За последние 2 дня</b> нет чатов, где клиент ждёт нашего ответа."
 	}
 
 	sorted := append([]domain.WaitingUsChat(nil), chats...)
@@ -122,7 +122,7 @@ func formatWaitingUsChats(chats []domain.WaitingUsChat, now time.Time) string {
 		}
 		fmt.Fprintf(
 			&b,
-			"\n%d. <b>%s</b> — %s\n   ⏱ Ожидаем ответ: <b>%s</b>",
+			"\n%d. <b>%s</b> — %s\n   ⏱ Клиент ждёт ответа: <b>%s</b>",
 			i+1,
 			html.EscapeString(chatTitleOrUnknown(chat.ChatTitle)),
 			html.EscapeString(chatEmployeeName(chat.EmployeeName)),

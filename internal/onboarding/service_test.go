@@ -23,7 +23,7 @@ func TestLogCommandOperationDurationIncludesCommandAndResultCount(t *testing.T) 
 	logCommandOperationDuration(
 		context.Background(),
 		123,
-		"/check",
+		"/no_reply",
 		time.Now().Add(-2*time.Second),
 		4,
 		"completed",
@@ -32,7 +32,7 @@ func TestLogCommandOperationDurationIncludesCommandAndResultCount(t *testing.T) 
 	for _, field := range []string{
 		"bot command operation completed",
 		"chat_id=123",
-		"command=/check",
+		"command=/no_reply",
 		"duration=",
 		"result_count=4",
 		"outcome=completed",
@@ -145,8 +145,9 @@ func TestSplitCommand(t *testing.T) {
 		cmd   string
 		args  string
 	}{
-		{input: "/go", cmd: "/go", args: ""},
-		{input: "/check", cmd: "/check", args: ""},
+		{input: "/report", cmd: "/report", args: ""},
+		{input: "/no_reply", cmd: "/no_reply", args: ""},
+		{input: "/no_reply@uniq_bot", cmd: "/no_reply", args: ""},
 		{input: "/employees", cmd: "/employees", args: ""},
 		{input: "/invite Иван Петров | Clients", cmd: "/invite", args: "Иван Петров | Clients"},
 	}
@@ -188,7 +189,8 @@ func TestFormatWaitingUsChats(t *testing.T) {
 	}}
 
 	got := formatWaitingUsChats(chats, now)
-	if !strings.Contains(got, "Виктория") || !strings.Contains(got, "UniQ") || !strings.Contains(got, "1 ч") {
+	if !strings.Contains(got, "Виктория") || !strings.Contains(got, "UniQ") || !strings.Contains(got, "1 ч") ||
+		!strings.Contains(got, "Клиент ждёт ответа") {
 		t.Fatalf("formatWaitingUsChats() = %q", got)
 	}
 

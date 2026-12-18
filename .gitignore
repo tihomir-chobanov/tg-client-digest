@@ -5,3 +5,4 @@ session.json
 *.db
 *.sqlite
 bin/
+CLAUDE.md

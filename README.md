@@ -35,7 +35,7 @@ Built with **Go (Golang)** using MTProto (`gotd/td`), **PostgreSQL** (`pgx/v5`),
 The application separates core domain models and port interfaces from external adapters (Telegram MTProto, LLM API, Telegram Bot Notifier, and PostgreSQL) and multi-tenant orchestration logic.
 
 ```text
-cmd/bot/main.go      ➔ Telegram bot /check and manager-only /go ➔ internal/onboarding
+cmd/bot/main.go      ➔ Telegram bot /no_reply and manager-only /report ➔ internal/onboarding
 cmd/reader/main.go   ➔ manual CLI runs
                          └─ config.Load() ➔ store.New() + RunMigrations() ➔ db.ListActiveEmployees()
                               └─ for each employee:
@@ -50,7 +50,7 @@ cmd/reader/main.go   ➔ manual CLI runs
 | Component | Responsibility |
 |---|---|
 | `cmd/reader/` | CLI runner iterating over all active employees, generating per-employee digests, and dispatching personal & manager reports |
-| `cmd/bot/` | Telegram bot entrypoint for employee onboarding, `/check`, manager-only `/go`, `/help`, `/invite`, and role-based reports |
+| `cmd/bot/` | Telegram bot entrypoint for employee onboarding, `/no_reply`, manager-only `/report`, `/help`, `/invite`, and role-based reports |
 | `internal/reader/` | Shared per-employee digest runner used by both the CLI and the Telegram bot |
 | `cmd/login/` | Optional interactive CLI utility for authenticating and creating an MTProto session outside the bot onboarding flow |
 | `internal/onboarding/` | Role-based commands, employee registration, Telegram login-code/password collection, and message formatting |
@@ -218,9 +218,11 @@ Start the Telegram bot after PostgreSQL and migrations are ready:
 go run ./cmd/bot
 ```
 
-Employees can send `/check` to see only their own chats that need a reply from us in the last two days. Managers can use `/check` to review active employees' chats and `/go` for the deprecated consolidated report across all active employees. `/go` is manager-only. `/help` lists the commands available to the current role; access is determined from the active employee role in the database.
+Employees can send `/no_reply` to see only their own chats that need a reply from us in the last two days. Managers can use `/no_reply` to review active employees' chats and `/report` for the full consolidated report (with LLM summaries) across all active employees. `/report` is manager-only. `/help` lists the commands available to the current role; access is determined from the active employee role in the database.
 
-Manager `/go` processes up to three employees concurrently; concurrent digest runs for the same employee are blocked until the active run finishes.
+The bot sets a per-role Telegram command menu (`setMyCommands`): a guest menu by default and a chat-scoped menu for every active employee, refreshed on startup, after registration and on `/help`.
+
+Manager `/no_reply` and `/report` process up to three employees concurrently; concurrent digest runs for the same employee are blocked until the active run finishes.
 
 ### 🕘 Scheduled Manager Digest
 

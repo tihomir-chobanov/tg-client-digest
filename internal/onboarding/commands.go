@@ -22,13 +22,15 @@ func (s *Service) handleHelp(ctx context.Context, chatID int64) {
 		s.reply(chatID, msgUnregisteredHelp)
 		return
 	}
+	// Refresh the menu here too: roles are changed manually in the database.
+	s.setChatMenu(ctx, chatID, employee.Role)
 	switch employee.Role {
 	case domain.RoleManager:
 		s.reply(chatID, msgManagerHelp)
 	case domain.RoleEmployee:
 		s.reply(chatID, msgEmployeeHelp)
 	default:
-		s.reply(chatID, msgDigestForbidden)
+		s.reply(chatID, msgUnregisteredHelp)
 	}
 }
 
@@ -54,13 +56,13 @@ func (s *Service) handleEmployees(ctx context.Context, chatID int64) {
 	s.reply(chatID, formatEmployeesList(employees))
 }
 
-// handleCheck runs a waiting-for-reply check within the requester's permitted scope.
-func (s *Service) handleCheck(ctx context.Context, chatID int64) {
+// handleNoReply refreshes chats and lists those waiting for our reply, within the requester's permitted scope.
+func (s *Service) handleNoReply(ctx context.Context, chatID int64) {
 	started := time.Now()
 	async := false
 	defer func() {
 		if !async {
-			logCommandOperationDuration(ctx, chatID, "/check", started, 0, "completed")
+			logCommandOperationDuration(ctx, chatID, "/no_reply", started, 0, "completed")
 		}
 	}()
 
@@ -71,7 +73,7 @@ func (s *Service) handleCheck(ctx context.Context, chatID int64) {
 		return
 	}
 	if requester == nil {
-		s.reply(chatID, msgDigestForbidden)
+		s.reply(chatID, msgNotRegistered)
 		return
 	}
 
@@ -92,11 +94,11 @@ func (s *Service) handleCheck(ctx context.Context, chatID int64) {
 	case domain.RoleEmployee:
 		employees = []domain.Employee{*requester}
 	default:
-		s.reply(chatID, msgDigestForbidden)
+		s.reply(chatID, msgNotRegistered)
 		return
 	}
 	if len(employees) == 0 {
-		s.reply(chatID, "✅ <b>waiting_us за последние 2 дня:</b> нет активных сотрудников.")
+		s.reply(chatID, "✅ Нет активных сотрудников для проверки.")
 		return
 	}
 	if !s.reserveDigestRuns(employees) {
@@ -111,7 +113,7 @@ func (s *Service) handleCheck(ctx context.Context, chatID int64) {
 		resultCount := 0
 		outcome := "completed"
 		defer func() {
-			logCommandOperationDuration(ctx, chatID, "/check", started, resultCount, outcome)
+			logCommandOperationDuration(ctx, chatID, "/no_reply", started, resultCount, outcome)
 		}()
 
 		// Manager checks use the manager's viewer cursor, not employees' personal cursors.
@@ -139,13 +141,13 @@ func (s *Service) handleCheck(ctx context.Context, chatID int64) {
 	}()
 }
 
-// handleDigest is deprecated; access remains manager-only.
-func (s *Service) handleDigest(ctx context.Context, chatID int64) {
+// handleReport sends a manager the full consolidated digest for all active employees, managers included.
+func (s *Service) handleReport(ctx context.Context, chatID int64) {
 	started := time.Now()
 	async := false
 	defer func() {
 		if !async {
-			logCommandOperationDuration(ctx, chatID, "/go", started, 0, "completed")
+			logCommandOperationDuration(ctx, chatID, "/report", started, 0, "completed")
 		}
 	}()
 
@@ -155,11 +157,7 @@ func (s *Service) handleDigest(ctx context.Context, chatID int64) {
 		s.reply(chatID, msgFailed)
 		return
 	}
-	if requester == nil {
-		s.reply(chatID, msgDigestForbidden)
-		return
-	}
-	if requester.Role != domain.RoleManager {
+	if requester == nil || requester.Role != domain.RoleManager {
 		s.reply(chatID, msgManagersOnly)
 		return
 	}
@@ -191,7 +189,7 @@ func (s *Service) handleDigest(ctx context.Context, chatID int64) {
 		resultCount := 0
 		outcome := "completed"
 		defer func() {
-			logCommandOperationDuration(ctx, chatID, "/go", started, resultCount, outcome)
+			logCommandOperationDuration(ctx, chatID, "/report", started, resultCount, outcome)
 		}()
 
 		reports := s.runDigestsParallel(ctx, employees, requester.ID, "manager digest")

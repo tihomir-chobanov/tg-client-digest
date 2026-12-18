@@ -72,7 +72,7 @@ func main() {
 	svc := onboarding.New(bot, db, cfg.TGAPIID, cfg.TGAPIHash, sessionsDir, runDigest, digestSender)
 
 	// Deprecated until explicitly enabled. Set SCHEDULER_ENABLED=true to restart the
-	// scheduled 09:00 manager digest logic without changing the /check command.
+	// scheduled 09:00 manager digest logic without changing the /no_reply command.
 	if strings.EqualFold(strings.TrimSpace(os.Getenv("SCHEDULER_ENABLED")), "true") {
 		almaty, err := time.LoadLocation("Asia/Almaty")
 		if err != nil {

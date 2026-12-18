@@ -333,6 +333,7 @@ func (s *Service) runLogin(ctx context.Context, chatID int64, phone string, p *p
 		return
 	}
 
+	s.setChatMenu(dbCtx, chatID, domain.RoleEmployee)
 	s.reply(chatID, msgSuccess)
 	s.reply(p.invite.CreatedBy, fmt.Sprintf(msgManagerNotified, html.EscapeString(p.invite.FullName), empID))
 	slog.Info("registered employee", "employee_id", empID, "chat_id", chatID)
