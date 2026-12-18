@@ -1,7 +1,15 @@
 # Deploys the Telegram bot (cmd/bot) to the VPS: build for Linux, copy, restart the systemd service.
-SSH_USER ?= ubuntu
-SSH_HOST ?= 194.110.54.239
-SSH_PORT ?= 22
+#
+# SSH_HOST is an alias from your local SSH config (~/.ssh/config), which holds the real
+# address, user and port, so they stay out of this public repository:
+#
+#   Host tg-digest-vps
+#       HostName <server address>
+#       User <ssh user>
+#       Port 22
+#
+# Override for one run: make deploy SSH_HOST=other-alias
+SSH_HOST ?= tg-digest-vps
 REMOTE_ROOT ?= /opt/tg-client-digest
 SUDO ?= sudo
 
@@ -22,15 +30,15 @@ LOGS_CMD = $(SUDO) journalctl -u $(SERVICE_NAME) -n 100 --no-pager
 RESTART_CMD = $(SUDO) systemctl restart $(SERVICE_NAME)
 
 ifeq ($(OS),Windows_NT)
-SCP_DEPLOY = powershell.exe -NoProfile -Command "$$ErrorActionPreference='Stop'; $$exe=@((Join-Path $$env:SystemRoot 'Sysnative\OpenSSH\scp.exe'),(Join-Path $$env:SystemRoot 'System32\OpenSSH\scp.exe')) | Where-Object { Test-Path $$_ } | Select-Object -First 1; if (-not $$exe) { $$exe=(Get-Command scp.exe -ErrorAction Stop).Source }; & $$exe -P $(SSH_PORT) '$(LOCAL_BINARY)' '$(SSH_USER)@$(SSH_HOST):$(REMOTE_TEMP)'; if ($$LASTEXITCODE -ne 0) { exit $$LASTEXITCODE }"
+SCP_DEPLOY = powershell.exe -NoProfile -Command "$$ErrorActionPreference='Stop'; $$exe=@((Join-Path $$env:SystemRoot 'Sysnative\OpenSSH\scp.exe'),(Join-Path $$env:SystemRoot 'System32\OpenSSH\scp.exe')) | Where-Object { Test-Path $$_ } | Select-Object -First 1; if (-not $$exe) { $$exe=(Get-Command scp.exe -ErrorAction Stop).Source }; & $$exe '$(LOCAL_BINARY)' '$(SSH_HOST):$(REMOTE_TEMP)'; if ($$LASTEXITCODE -ne 0) { exit $$LASTEXITCODE }"
 define ssh_run
-powershell.exe -NoProfile -Command "$$ErrorActionPreference='Stop'; $$exe=@((Join-Path $$env:SystemRoot 'Sysnative\OpenSSH\ssh.exe'),(Join-Path $$env:SystemRoot 'System32\OpenSSH\ssh.exe')) | Where-Object { Test-Path $$_ } | Select-Object -First 1; if (-not $$exe) { $$exe=(Get-Command ssh.exe -ErrorAction Stop).Source }; & $$exe -p $(SSH_PORT) '$(SSH_USER)@$(SSH_HOST)' '$(1)'; if ($$LASTEXITCODE -ne 0) { exit $$LASTEXITCODE }"
+powershell.exe -NoProfile -Command "$$ErrorActionPreference='Stop'; $$exe=@((Join-Path $$env:SystemRoot 'Sysnative\OpenSSH\ssh.exe'),(Join-Path $$env:SystemRoot 'System32\OpenSSH\ssh.exe')) | Where-Object { Test-Path $$_ } | Select-Object -First 1; if (-not $$exe) { $$exe=(Get-Command ssh.exe -ErrorAction Stop).Source }; & $$exe '$(SSH_HOST)' '$(1)'; if ($$LASTEXITCODE -ne 0) { exit $$LASTEXITCODE }"
 endef
 BUILD_CMD = powershell.exe -NoProfile -Command "$$null = New-Item -ItemType Directory -Force bin; $$env:GOOS='linux'; $$env:GOARCH='amd64'; $$env:CGO_ENABLED='0'; go build -o $(LOCAL_BINARY) $(BUILD_PKG); exit $$LASTEXITCODE"
 else
-SCP_DEPLOY = scp -P $(SSH_PORT) "$(LOCAL_BINARY)" "$(SSH_USER)@$(SSH_HOST):$(REMOTE_TEMP)"
+SCP_DEPLOY = scp "$(LOCAL_BINARY)" "$(SSH_HOST):$(REMOTE_TEMP)"
 define ssh_run
-ssh -p $(SSH_PORT) "$(SSH_USER)@$(SSH_HOST)" "$(1)"
+ssh "$(SSH_HOST)" "$(1)"
 endef
 BUILD_CMD = mkdir -p bin && GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o $(LOCAL_BINARY) $(BUILD_PKG)
 endif
